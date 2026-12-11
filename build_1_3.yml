@@ -1,0 +1,2367 @@
+# Комета VPN 4.1: сборка APK на GitHub.
+# Этот файл должен лежать в репозитории по пути .github/workflows/build.yml
+name: Kometa APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # Счётчик "Сейчас в сети": вставьте сюда адрес своей Firebase Realtime Database
+      # (вида https://имя-default-rtdb.firebaseio.com). Пусто = счётчик выключен.
+      COUNTER_URL: ''
+    steps:
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '8.9'
+
+      - name: Настройки проекта
+        run: |
+          set -euo pipefail
+          mkdir -p "$(dirname settings.gradle)"
+          cat > settings.gradle <<'KOMETA_EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = 'KometaVPN'
+          include ':app'
+          KOMETA_EOF
+          mkdir -p "$(dirname app/build.gradle)"
+          cat > app/build.gradle <<'KOMETA_EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+
+          android {
+              namespace 'app.kometa.vpn'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'app.kometa.vpn'
+                  minSdk 26
+                  targetSdk 33
+                  versionCode 5
+                  versionName '4.1'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              packaging {
+                  jniLibs {
+                      useLegacyPackaging = true
+                      keepDebugSymbols += '**/libmihomo.so'
+                  }
+              }
+              lint {
+                  abortOnError false
+                  checkReleaseBuilds false
+              }
+          }
+          KOMETA_EOF
+          mkdir -p "$(dirname app/src/main/AndroidManifest.xml)"
+          cat > app/src/main/AndroidManifest.xml <<'KOMETA_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LAUNCHER" />
+                  </intent>
+              </queries>
+              <application
+                  android:allowBackup="false"
+                  android:icon="@drawable/icon"
+                  android:label="Комета VPN"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:configChanges="orientation|screenSize|uiMode|keyboardHidden"
+                      android:exported="true"
+                      android:launchMode="singleTask"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                      <intent-filter>
+                          <action android:name="android.intent.action.VIEW" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <category android:name="android.intent.category.BROWSABLE" />
+                          <data android:scheme="vless" />
+                          <data android:scheme="vmess" />
+                          <data android:scheme="trojan" />
+                          <data android:scheme="ss" />
+                          <data android:scheme="hysteria2" />
+                          <data android:scheme="hy2" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".KometaService"
+                      android:exported="false"
+                      android:permission="android.permission.BIND_VPN_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.net.VpnService" />
+                      </intent-filter>
+                  </service>
+              </application>
+          </manifest>
+          KOMETA_EOF
+          mkdir -p "$(dirname app/src/main/res/drawable/icon.xml)"
+          cat > app/src/main/res/drawable/icon.xml <<'KOMETA_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="48dp"
+              android:height="48dp"
+              android:viewportWidth="24"
+              android:viewportHeight="24">
+              <path android:fillColor="#6750A4" android:pathData="M0,0h24v24h-24z" />
+              <path android:fillColor="#FFFFFF" android:pathData="M15,5a4,4 0,1 1,-0.1 0z" />
+              <path android:strokeColor="#FFFFFF" android:strokeWidth="1.8" android:strokeLineCap="round" android:pathData="M10.5,10L4,16.5M13,13.5L8,19.5M9.5,7.5L5,10.5" />
+          </vector>
+          KOMETA_EOF
+
+      - name: Код приложения
+        run: |
+          set -euo pipefail
+          mkdir -p "$(dirname app/src/main/java/hev/htproxy/TProxyService.java)"
+          cat > app/src/main/java/hev/htproxy/TProxyService.java <<'KOMETA_EOF'
+          package hev.htproxy;
+
+          /** Мост к библиотеке hev-socks5-tunnel. Имя пакета и класса менять нельзя. */
+          public final class TProxyService {
+              static {
+                  System.loadLibrary("hev-socks5-tunnel");
+              }
+
+              public static native void TProxyStartService(String configPath, int fd);
+
+              public static native void TProxyStopService();
+
+              public static native long[] TProxyGetStats();
+          }
+          KOMETA_EOF
+          mkdir -p "$(dirname app/src/main/java/app/kometa/vpn/Gate.java)"
+          cat > app/src/main/java/app/kometa/vpn/Gate.java <<'KOMETA_EOF'
+          package app.kometa.vpn;
+
+          import java.io.BufferedReader;
+          import java.io.IOException;
+          import java.io.InputStreamReader;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.nio.charset.StandardCharsets;
+          import java.util.ArrayList;
+          import java.util.Arrays;
+          import java.util.Base64;
+          import java.util.List;
+          import java.util.Locale;
+          import java.util.Map;
+          import java.util.TreeMap;
+
+          /** Открытый список серверов VPN Gate (Университет Цукубы). */
+          final class Gate {
+              static final class Server {
+                  String ip, proto, cipher, auth, ca, cert, key, country;
+                  int port;
+                  long score;
+
+                  String countryName() {
+                      return new Locale("", country).getDisplayCountry(new Locale("ru"));
+                  }
+
+                  String config() {
+                      return "mixed-port: 1080\n"
+                              + "allow-lan: false\n"
+                              + "mode: rule\n"
+                              + "log-level: warning\n"
+                              + "ipv6: false\n"
+                              + "find-process-mode: \"off\"\n"
+                              + "proxies:\n"
+                              + "  - name: gate\n"
+                              + "    type: openvpn\n"
+                              + "    server: " + ip + "\n"
+                              + "    port: " + port + "\n"
+                              + "    proto: " + proto + "\n"
+                              + "    udp: true\n"
+                              + "    cipher: " + cipher + "\n"
+                              + "    auth: " + auth + "\n"
+                              + "    handshake-timeout: 20\n"
+                              + "    ping: 3\n"
+                              + "    ping-restart: 30\n"
+                              + "    remote-dns-resolve: true\n"
+                              + "    dns: [1.1.1.1, 8.8.8.8]\n"
+                              + block("ca", ca)
+                              + block("cert", cert)
+                              + block("key", key)
+                              + "rules:\n"
+                              + "  - MATCH,gate\n";
+                  }
+
+                  private static String block(String name, String pem) {
+                      return "    " + name + ": |\n      " + pem.replace("\n", "\n      ") + "\n";
+                  }
+              }
+
+              private static final List<String> CIPHERS = Arrays.asList(
+                      "AES-128-CBC", "AES-192-CBC", "AES-256-CBC",
+                      "AES-128-GCM", "AES-192-GCM", "AES-256-GCM", "CHACHA20-POLY1305");
+              private static final List<String> HASHES = Arrays.asList(
+                      "MD5", "SHA1", "SHA256", "SHA384", "SHA512");
+
+              private static volatile List<Server> cache = new ArrayList<>();
+              private static long loadedAt;
+
+              static synchronized void load(boolean force) throws IOException {
+                  boolean fresh = System.currentTimeMillis() - loadedAt < 10 * 60 * 1000;
+                  if (!force && fresh && !cache.isEmpty()) {
+                      return;
+                  }
+                  HttpURLConnection c = (HttpURLConnection)
+                          new URL("https://www.vpngate.net/api/iphone/").openConnection();
+                  c.setConnectTimeout(15000);
+                  c.setReadTimeout(20000);
+                  try (BufferedReader reader = new BufferedReader(
+                          new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8))) {
+                      List<Server> found = parse(reader);
+                      if (found.isEmpty()) {
+                          throw new IOException("пустой список");
+                      }
+                      cache = found;
+                      loadedAt = System.currentTimeMillis();
+                  } finally {
+                      c.disconnect();
+                  }
+              }
+
+              static List<Server> parse(BufferedReader reader) throws IOException {
+                  List<Server> result = new ArrayList<>();
+                  String line;
+                  while ((line = reader.readLine()) != null) {
+                      if (line.startsWith("*") || line.startsWith("#")) {
+                          continue;
+                      }
+                      String[] f = line.split(",", -1);
+                      if (f.length < 15 || !f[6].matches("[A-Z]{2}")) {
+                          continue;
+                      }
+                      try {
+                          byte[] data = Base64.getDecoder().decode(f[f.length - 1].trim());
+                          Server server = profile(new String(data, StandardCharsets.UTF_8));
+                          if (server != null) {
+                              server.country = f[6];
+                              server.score = Long.parseLong(f[2]);
+                              result.add(server);
+                          }
+                      } catch (IllegalArgumentException ignored) {
+                          // испорченная строка списка
+                      }
+                  }
+                  return result;
+              }
+
+              private static Server profile(String text) {
+                  Server s = new Server();
+                  s.cipher = "AES-128-CBC";
+                  s.auth = "SHA1";
+                  String[] lines = text.split("\\r?\\n");
+                  for (int i = 0; i < lines.length; i++) {
+                      String line = lines[i].trim();
+                      if (line.equals("<ca>") || line.equals("<cert>") || line.equals("<key>")) {
+                          String name = line.substring(1, line.length() - 1);
+                          StringBuilder pem = new StringBuilder();
+                          while (++i < lines.length && !lines[i].trim().equals("</" + name + ">")) {
+                              String part = lines[i].trim();
+                              if (!part.isEmpty() && !part.startsWith("#")) {
+                                  pem.append(pem.length() == 0 ? "" : "\n").append(part);
+                              }
+                          }
+                          if (name.equals("ca")) {
+                              s.ca = pem.toString();
+                          } else if (name.equals("cert")) {
+                              s.cert = pem.toString();
+                          } else {
+                              s.key = pem.toString();
+                          }
+                          continue;
+                      }
+                      String[] p = line.split("\\s+");
+                      if (p.length > 1 && p[0].equals("proto")) {
+                          s.proto = p[1].startsWith("tcp") ? "tcp" : p[1];
+                      } else if (p.length > 2 && p[0].equals("remote")) {
+                          s.ip = p[1];
+                          s.port = Integer.parseInt(p[2]);
+                      } else if (p.length > 1 && p[0].equals("cipher")) {
+                          s.cipher = p[1];
+                      } else if (p.length > 1 && p[0].equals("auth")) {
+                          s.auth = p[1];
+                      }
+                  }
+                  boolean ok = s.ip != null && s.ip.matches("\\d{1,3}(\\.\\d{1,3}){3}")
+                          && s.port > 0 && s.port < 65536
+                          && ("udp".equals(s.proto) || "tcp".equals(s.proto))
+                          && CIPHERS.contains(s.cipher) && HASHES.contains(s.auth)
+                          && isPem(s.ca) && isPem(s.cert) && isPem(s.key);
+                  return ok ? s : null;
+              }
+
+              private static boolean isPem(String pem) {
+                  return pem != null && pem.startsWith("-----BEGIN ")
+                          && pem.matches("[A-Za-z0-9+/= \\-\\n]+");
+              }
+
+              /** Серверы страны (или все для "ANY"), лучшие первыми. */
+              static List<Server> pick(String country) throws IOException {
+                  load(false);
+                  List<Server> result = new ArrayList<>();
+                  for (Server s : cache) {
+                      if (country.equals("ANY") || s.country.equals(country)) {
+                          result.add(s);
+                      }
+                  }
+                  result.sort((a, b) -> Long.compare(b.score, a.score));
+                  return result;
+              }
+
+              /** JSON вида {"JP":40,"US":3}; "{}" пока список не загружен. */
+              static String counts() {
+                  Map<String, Integer> map = new TreeMap<>();
+                  List<Server> all = cache;
+                  for (Server s : all) {
+                      map.merge(s.country, 1, Integer::sum);
+                  }
+                  if (!all.isEmpty()) {
+                      map.put("ANY", all.size());
+                  }
+                  StringBuilder json = new StringBuilder("{");
+                  for (Map.Entry<String, Integer> e : map.entrySet()) {
+                      json.append(json.length() > 1 ? "," : "")
+                              .append('"').append(e.getKey()).append("\":").append(e.getValue());
+                  }
+                  return json.append('}').toString();
+              }
+          }
+          KOMETA_EOF
+          mkdir -p "$(dirname app/src/main/java/app/kometa/vpn/Sub.java)"
+          cat > app/src/main/java/app/kometa/vpn/Sub.java <<'KOMETA_EOF'
+          package app.kometa.vpn;
+
+          import org.json.JSONException;
+          import org.json.JSONObject;
+
+          import java.io.ByteArrayOutputStream;
+          import java.io.File;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.net.HttpURLConnection;
+          import java.net.InetSocketAddress;
+          import java.net.Proxy;
+          import java.net.Socket;
+          import java.net.URL;
+          import java.net.URLDecoder;
+          import java.nio.charset.StandardCharsets;
+          import java.nio.file.Files;
+          import java.util.ArrayList;
+          import java.util.Base64;
+          import java.util.List;
+          import java.util.Locale;
+          import java.util.regex.Matcher;
+          import java.util.regex.Pattern;
+
+          /** Серверы, добавленные пользователем по ссылке-подписке или вручную. */
+          final class Sub {
+              static final String AGENT = "KometaVPN/4.1";
+
+              private static final String LINK =
+                      "(?i)(vless|vmess|ss|ssr|trojan|hysteria|hysteria2|hy2|tuic|anytls)://.+";
+              /** Программы, которые прячут адрес подписки внутри своей ссылки: happ://add/https://… */
+              private static final String WRAP =
+                      "(?i)(happ|clash|clashmeta|clash-verge|sing-box|singbox|v2raytun|v2rayng|v2rayn|hiddify"
+                              + "|streisand|shadowrocket|flclash|nekobox|karing|stash|surge|loon)";
+              private static final String ACTION =
+                      "(?i)(add|import|sub|subscription|install-config|import-remote-profile|config|profile|url)";
+
+              /** Всё, что нашлось в тексте, который вставил пользователь. */
+              static final class Found {
+                  final List<String> links = new ArrayList<>();
+                  final List<String> urls = new ArrayList<>();
+                  boolean encrypted;
+                  boolean insecure;
+              }
+
+              static Found extract(String input) {
+                  Found found = new Found();
+                  collect(input, found, 0);
+                  return found;
+              }
+
+              private static void collect(String input, Found found, int depth) {
+                  String text = input == null ? "" : input.replace("﻿", "").trim();
+                  if (text.isEmpty() || depth > 4) {
+                      return;
+                  }
+                  if (!text.contains("://")) {
+                      for (String link : parse(text)) {
+                          addUnique(found.links, link);
+                      }
+                      return;
+                  }
+                  for (String token : text.split("\\s+")) {
+                      item(token.trim(), found, depth);
+                  }
+              }
+
+              private static void item(String token, Found found, int depth) {
+                  int at = token.indexOf("://");
+                  if (at <= 0) {
+                      return;
+                  }
+                  if (token.matches(LINK)) {
+                      addUnique(found.links, token);
+                      return;
+                  }
+                  String scheme = token.substring(0, at).toLowerCase(Locale.ROOT);
+                  String rest = token.substring(at + 3);
+                  if (scheme.equals("https")) {
+                      addUnique(found.urls, token);
+                  } else if (scheme.equals("http")) {
+                      found.insecure = true;
+                  } else if (scheme.equals("happ") && rest.regionMatches(true, 0, "crypt", 0, 5)) {
+                      found.encrypted = true;
+                  } else if (scheme.matches(WRAP)) {
+                      collect(unwrap(rest), found, depth + 1);
+                  }
+              }
+
+              /** happ://add/https%3A%2F%2F… → https://… ; clash://install-config?url=… → адрес из url=. */
+              private static String unwrap(String rest) {
+                  Matcher query = Pattern.compile("(?:^|[?&])url=([^&#]+)").matcher(rest);
+                  if (query.find()) {
+                      return unescape(query.group(1));
+                  }
+                  String tail = rest;
+                  int slash = rest.indexOf('/');
+                  if (slash > 0 && rest.substring(0, slash).matches(ACTION)) {
+                      tail = rest.substring(slash + 1);
+                  }
+                  return unescape(tail);
+              }
+
+              private static String unescape(String s) {
+                  if (s.matches("(?i)^[a-z0-9]+%3A.*")) {
+                      try {
+                          return URLDecoder.decode(s.replace("+", "%2B"), "UTF-8");
+                      } catch (IOException | IllegalArgumentException ignored) {
+                          // оставляем как есть
+                      }
+                  }
+                  return s;
+              }
+
+              private static void addUnique(List<String> list, String value) {
+                  if (!list.contains(value)) {
+                      list.add(value);
+                  }
+              }
+
+              static List<String> parse(String body) {
+                  List<String> result = new ArrayList<>();
+                  String text = body.replace("﻿", "").trim();
+                  if (!text.contains("://")) {
+                      try {
+                          text = decode(text);
+                      } catch (IllegalArgumentException e) {
+                          return result;
+                      }
+                  }
+                  for (String line : text.split("\\r?\\n")) {
+                      if (line.trim().matches(LINK)) {
+                          result.add(line.trim());
+                      }
+                  }
+                  return result;
+              }
+
+              private static String decode(String text) {
+                  String clean = text.replaceAll("\\s", "").replace('-', '+').replace('_', '/');
+                  return new String(Base64.getDecoder().decode(clean), StandardCharsets.UTF_8);
+              }
+
+              static String name(String link) {
+                  try {
+                      if (link.regionMatches(true, 0, "vmess://", 0, 8)) {
+                          Matcher m = Pattern.compile("\"ps\"\\s*:\\s*\"([^\"]*)\"")
+                                  .matcher(decode(link.substring(8)));
+                          if (m.find()) {
+                              return unicode(m.group(1));
+                          }
+                      }
+                      int hash = link.indexOf('#');
+                      if (hash >= 0 && hash + 1 < link.length()) {
+                          return URLDecoder.decode(link.substring(hash + 1).replace("+", "%2B"), "UTF-8");
+                      }
+                  } catch (IllegalArgumentException | IOException ignored) {
+                      // имя не читается
+                  }
+                  return link.substring(0, link.indexOf(':')).toUpperCase(Locale.ROOT) + " сервер";
+              }
+
+              private static String unicode(String s) {
+                  StringBuilder out = new StringBuilder();
+                  for (int i = 0; i < s.length(); i++) {
+                      if (s.startsWith("\\u", i) && i + 6 <= s.length()) {
+                          out.append((char) Integer.parseInt(s.substring(i + 2, i + 6), 16));
+                          i += 5;
+                      } else {
+                          out.append(s.charAt(i));
+                      }
+                  }
+                  return out.toString();
+              }
+
+              /** Имя, которое пользователь дал серверу, или имя из самой ссылки. */
+              static String title(JSONObject names, String link) {
+                  String custom = names.optString(link, "");
+                  return custom.isEmpty() ? name(link) : custom;
+              }
+
+              static JSONObject names(File dir) {
+                  try {
+                      File file = new File(dir, "names.json");
+                      if (file.exists()) {
+                          return new JSONObject(new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8));
+                      }
+                  } catch (IOException | JSONException ignored) {
+                      // имён нет
+                  }
+                  return new JSONObject();
+              }
+
+              /** Пустое имя возвращает серверу исходное название. */
+              static void rename(File dir, String link, String name) throws IOException {
+                  JSONObject names = names(dir);
+                  String clean = name.trim();
+                  try {
+                      if (clean.isEmpty()) {
+                          names.remove(link);
+                      } else {
+                          names.put(link, clean.length() > 60 ? clean.substring(0, 60) : clean);
+                      }
+                  } catch (JSONException e) {
+                      throw new IOException(e);
+                  }
+                  Files.write(new File(dir, "names.json").toPath(),
+                          names.toString().getBytes(StandardCharsets.UTF_8));
+              }
+
+              // ---------- загрузка ----------
+
+              static String download(String address) throws IOException {
+                  String body = fetch(address, AGENT, null);
+                  if (parse(body).isEmpty()) {
+                      // некоторые панели отдают список серверов только известным программам
+                      try {
+                          String other = fetch(address, "v2rayN/7.0", null);
+                          if (!parse(other).isEmpty()) {
+                              return other;
+                          }
+                      } catch (IOException ignored) {
+                          // оставляем первый ответ
+                      }
+                  }
+                  return body;
+              }
+
+              static String fetch(String address, String agent, Proxy proxy) throws IOException {
+                  URL url = new URL(address);
+                  HttpURLConnection c = (HttpURLConnection)
+                          (proxy == null ? url.openConnection() : url.openConnection(proxy));
+                  c.setConnectTimeout(15000);
+                  c.setReadTimeout(20000);
+                  c.setRequestProperty("User-Agent", agent);
+                  c.setRequestProperty("Accept", "*/*");
+                  try (InputStream in = c.getInputStream()) {
+                      ByteArrayOutputStream out = new ByteArrayOutputStream();
+                      byte[] buffer = new byte[8192];
+                      int n;
+                      while ((n = in.read(buffer)) > 0) {
+                          out.write(buffer, 0, n);
+                          if (out.size() > 2000000) {
+                              throw new IOException("слишком большой ответ");
+                          }
+                      }
+                      return out.toString("UTF-8");
+                  } finally {
+                      c.disconnect();
+                  }
+              }
+
+              // ---------- пинг ----------
+
+              private static boolean udp(String link) {
+                  String s = link.toLowerCase(Locale.ROOT);
+                  return s.startsWith("hysteria://") || s.startsWith("hysteria2://")
+                          || s.startsWith("hy2://") || s.startsWith("tuic://");
+              }
+
+              /** Адрес и порт сервера из ссылки или null. */
+              static String[] endpoint(String link) {
+                  try {
+                      int at = link.indexOf("://");
+                      String scheme = link.substring(0, at).toLowerCase(Locale.ROOT);
+                      String rest = link.substring(at + 3);
+                      if (scheme.equals("vmess")) {
+                          String json = decode(rest.split("[#?]")[0]);
+                          Matcher host = Pattern.compile("\"add\"\\s*:\\s*\"([^\"]+)\"").matcher(json);
+                          Matcher port = Pattern.compile("\"port\"\\s*:\\s*\"?(\\d+)\"?").matcher(json);
+                          return host.find() && port.find()
+                                  ? new String[]{host.group(1), port.group(1)} : null;
+                      }
+                      if (scheme.equals("ssr")) {
+                          return null;
+                      }
+                      rest = rest.split("#")[0];
+                      int q = rest.indexOf('?');
+                      if (q >= 0) {
+                          rest = rest.substring(0, q);
+                      }
+                      int slash = rest.indexOf('/');
+                      if (slash >= 0) {
+                          rest = rest.substring(0, slash);
+                      }
+                      if (scheme.equals("ss") && !rest.contains("@")) {
+                          rest = decode(rest);
+                      }
+                      String hostPort = rest.substring(rest.lastIndexOf('@') + 1);
+                      String host;
+                      String port = "443";
+                      if (hostPort.startsWith("[")) {
+                          int end = hostPort.indexOf(']');
+                          host = hostPort.substring(1, end);
+                          if (hostPort.length() > end + 2 && hostPort.charAt(end + 1) == ':') {
+                              port = hostPort.substring(end + 2);
+                          }
+                      } else {
+                          int colon = hostPort.lastIndexOf(':');
+                          host = colon >= 0 ? hostPort.substring(0, colon) : hostPort;
+                          if (colon >= 0) {
+                              port = hostPort.substring(colon + 1);
+                          }
+                      }
+                      Matcher digits = Pattern.compile("\\d+").matcher(port);
+                      return !host.isEmpty() && digits.find() ? new String[]{host, digits.group()} : null;
+                  } catch (RuntimeException e) {
+                      return null;
+                  }
+              }
+
+              /** Миллисекунды до сервера; -1 не ответил; -2 проверить нельзя (UDP и редкие форматы). */
+              static int ping(String link) {
+                  String[] end = udp(link) ? null : endpoint(link);
+                  if (end == null) {
+                      return -2;
+                  }
+                  long start = System.nanoTime();
+                  try (Socket socket = new Socket()) {
+                      socket.connect(new InetSocketAddress(end[0], Integer.parseInt(end[1])), 4000);
+                      return (int) ((System.nanoTime() - start) / 1000000);
+                  } catch (IOException | RuntimeException e) {
+                      return -1;
+                  }
+              }
+
+              // ---------- файлы ----------
+
+              static List<String> readList(File dir, String file) {
+                  try {
+                      File f = new File(dir, file);
+                      if (f.exists()) {
+                          List<String> lines = new ArrayList<>();
+                          for (String line : Files.readAllLines(f.toPath(), StandardCharsets.UTF_8)) {
+                              if (!line.trim().isEmpty()) {
+                                  lines.add(line.trim());
+                              }
+                          }
+                          return lines;
+                      }
+                  } catch (IOException ignored) {
+                      // список не читается
+                  }
+                  return new ArrayList<>();
+              }
+
+              static void writeList(File dir, String file, List<String> lines) throws IOException {
+                  Files.write(new File(dir, file).toPath(), lines, StandardCharsets.UTF_8);
+              }
+
+              static List<String> read(File dir) {
+                  return readList(dir, "links.txt");
+              }
+
+              static void write(File dir, List<String> links) throws IOException {
+                  writeList(dir, "links.txt", links);
+              }
+
+              // ---------- настройки ядра ----------
+
+              static String[] dns(String key) {
+                  switch (key == null ? "" : key) {
+                      case "google":
+                          return new String[]{"8.8.8.8", "8.8.4.4"};
+                      case "adguard":
+                          return new String[]{"94.140.14.14", "94.140.15.15"};
+                      case "quad9":
+                          return new String[]{"9.9.9.9", "149.112.112.112"};
+                      default:
+                          return new String[]{"1.1.1.1", "1.0.0.1"};
+                  }
+              }
+
+              static String config(String[] dns) {
+                  String list = "[" + String.join(", ", dns) + "]";
+                  return "mixed-port: 1080\n"
+                          + "allow-lan: false\n"
+                          + "mode: rule\n"
+                          + "log-level: warning\n"
+                          + "ipv6: false\n"
+                          + "find-process-mode: \"off\"\n"
+                          + "dns:\n"
+                          + "  enable: true\n"
+                          + "  ipv6: false\n"
+                          + "  default-nameserver: " + list + "\n"
+                          + "  nameserver: " + list + "\n"
+                          + "proxy-providers:\n"
+                          + "  sub:\n"
+                          + "    type: file\n"
+                          + "    path: ./sub.txt\n"
+                          + "proxy-groups:\n"
+                          + "  - name: gate\n"
+                          + "    type: select\n"
+                          + "    use: [sub]\n"
+                          + "    empty-fallback: REJECT\n"
+                          + "rules:\n"
+                          + "  - MATCH,gate\n";
+              }
+          }
+          KOMETA_EOF
+          mkdir -p "$(dirname app/src/main/java/app/kometa/vpn/KometaService.java)"
+          cat > app/src/main/java/app/kometa/vpn/KometaService.java <<'KOMETA_EOF'
+          package app.kometa.vpn;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.content.pm.PackageManager;
+          import android.graphics.drawable.Icon;
+          import android.net.VpnService;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.os.ParcelFileDescriptor;
+          import android.os.SystemClock;
+
+          import java.io.File;
+          import java.io.IOException;
+          import java.net.HttpURLConnection;
+          import java.net.InetSocketAddress;
+          import java.net.Proxy;
+          import java.net.URL;
+          import java.nio.charset.StandardCharsets;
+          import java.nio.file.Files;
+          import java.util.Base64;
+          import java.util.List;
+          import java.util.concurrent.TimeUnit;
+
+          import hev.htproxy.TProxyService;
+
+          public class KometaService extends VpnService {
+              static volatile boolean running = false;
+              static volatile boolean busy = false;
+              static volatile String region = "ANY";
+              static volatile String status = "VPN выключен";
+              /** Трафик за сеанс (байты), скорость (байт/с) и момент включения. */
+              static volatile long rx, tx, rxSpeed, txSpeed, since;
+
+              private final Handler main = new Handler(Looper.getMainLooper());
+              private ParcelFileDescriptor tun;
+              private Process proxy;
+              private volatile int generation;
+              private SharedPreferences prefs;
+              private long lastRx, lastTx;
+
+              private final Runnable tick = new Runnable() {
+                  @Override
+                  public void run() {
+                      if (!running || tun == null) {
+                          return;
+                      }
+                      try {
+                          long[] s = TProxyService.TProxyGetStats();
+                          if (s != null && s.length >= 4) {
+                              txSpeed = Math.max(0, s[1] - lastTx);
+                              rxSpeed = Math.max(0, s[3] - lastRx);
+                              lastTx = s[1];
+                              lastRx = s[3];
+                              tx = s[1];
+                              rx = s[3];
+                          }
+                      } catch (Exception | LinkageError ignored) {
+                          // статистика недоступна
+                      }
+                      main.postDelayed(this, 1000);
+                  }
+              };
+
+              private String dnsKey() {
+                  return prefs.getString("dns", "cf");
+              }
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  prefs = getSharedPreferences("kometa", MODE_PRIVATE);
+                  if (intent == null || "stop".equals(intent.getAction())) {
+                      shutdown("VPN выключен");
+                      return START_NOT_STICKY;
+                  }
+                  try {
+                      startForeground(1, notification());
+                  } catch (Exception e) {
+                      shutdown("Ошибка запуска: " + e.getMessage());
+                      return START_NOT_STICKY;
+                  }
+                  final int current = ++generation;
+                  stopProxy();
+                  final String extra = intent.getStringExtra("region");
+                  final String country = extra == null ? "ANY" : extra;
+                  region = country;
+                  running = false;
+                  busy = true;
+                  status = "Получаю список серверов…";
+                  new Thread(() -> connect(current, country)).start();
+                  return START_NOT_STICKY;
+              }
+
+              /** Пробует серверы по очереди; VPN включается только после ответа сервера. */
+              private void connect(int current, String country) {
+                  try {
+                      if (country.startsWith("SUB:")) {
+                          connectLink(current, Integer.parseInt(country.substring(4)));
+                          return;
+                      }
+                      List<Gate.Server> servers;
+                      try {
+                          servers = Gate.pick(country);
+                      } catch (IOException e) {
+                          fail(current, "Список серверов не загрузился. Возможно, vpngate.net заблокирован в вашей сети.");
+                          return;
+                      }
+                      if (servers.isEmpty()) {
+                          fail(current, "Сейчас в этой стране нет серверов. Выберите «Авто» или другую страну.");
+                          return;
+                      }
+                      int total = Math.min(servers.size(), 8);
+                      for (int i = 0; i < total && current == generation; i++) {
+                          Gate.Server server = servers.get(i);
+                          status = "Пробую сервер " + (i + 1) + " из " + total + "…";
+                          Process started = startProxy(current, server.config(), null);
+                          if (started == null) {
+                              return;
+                          }
+                          long ms = probe(current, started);
+                          if (ms >= 0) {
+                              String text = "VPN включён: " + server.countryName() + ", " + ms + " мс";
+                              main.post(() -> finish(current, started, text));
+                              return;
+                          }
+                          if (current == generation) {
+                              stopProxy();
+                          }
+                      }
+                      fail(current, "Ни один сервер не ответил. " + lastError());
+                  } catch (Exception e) {
+                      fail(current, "Ошибка: " + e.getMessage());
+                  }
+              }
+
+              private void connectLink(int current, int index) throws IOException {
+                  List<String> links = Sub.read(getFilesDir());
+                  if (index < 0 || index >= links.size()) {
+                      fail(current, "Этот сервер из ссылки не найден");
+                      return;
+                  }
+                  String link = links.get(index);
+                  status = "Подключаюсь…";
+                  Process started = startProxy(current, Sub.config(Sub.dns(dnsKey())), link);
+                  if (started == null) {
+                      return;
+                  }
+                  long ms = probe(current, started);
+                  if (ms >= 0) {
+                      String text = "VPN включён: " + Sub.title(Sub.names(getFilesDir()), link) + ", " + ms + " мс";
+                      main.post(() -> finish(current, started, text));
+                  } else {
+                      fail(current, "Сервер из ссылки не ответил. " + lastError());
+                  }
+              }
+
+              private synchronized Process startProxy(int current, String text, String link) throws IOException {
+                  if (current != generation) {
+                      return null;
+                  }
+                  File dir = new File(getFilesDir(), "core");
+                  dir.mkdirs();
+                  File config = new File(dir, "config.yaml");
+                  Files.write(config.toPath(), text.getBytes(StandardCharsets.UTF_8));
+                  if (link != null) {
+                      byte[] data = Base64.getEncoder().encode(link.getBytes(StandardCharsets.UTF_8));
+                      Files.write(new File(dir, "sub.txt").toPath(), data);
+                  }
+                  ProcessBuilder builder = new ProcessBuilder(
+                          getApplicationInfo().nativeLibraryDir + "/libmihomo.so",
+                          "-d", dir.getAbsolutePath(),
+                          "-f", config.getAbsolutePath());
+                  builder.redirectErrorStream(true);
+                  builder.redirectOutput(new File(dir, "core.log"));
+                  proxy = builder.start();
+                  return proxy;
+              }
+
+              private long probe(int current, Process process) {
+                  long end = SystemClock.elapsedRealtime() + 22000;
+                  while (current == generation && process.isAlive() && SystemClock.elapsedRealtime() < end) {
+                      try {
+                          Thread.sleep(1000);
+                          Proxy socks = new Proxy(Proxy.Type.SOCKS, new InetSocketAddress("127.0.0.1", 1080));
+                          HttpURLConnection c = (HttpURLConnection)
+                                  new URL("https://www.gstatic.com/generate_204").openConnection(socks);
+                          c.setConnectTimeout(6000);
+                          c.setReadTimeout(6000);
+                          long start = SystemClock.elapsedRealtime();
+                          int code = c.getResponseCode();
+                          c.disconnect();
+                          if (code == 204) {
+                              return SystemClock.elapsedRealtime() - start;
+                          }
+                      } catch (IOException ignored) {
+                          // сервер ещё не готов
+                      } catch (InterruptedException e) {
+                          return -1;
+                      }
+                  }
+                  return -1;
+              }
+
+              private void finish(int current, Process started, String text) {
+                  if (current != generation) {
+                      return;
+                  }
+                  try {
+                      startTunnel();
+                  } catch (Exception | LinkageError e) {
+                      shutdown("Ошибка запуска: " + e.getMessage());
+                      return;
+                  }
+                  busy = false;
+                  running = true;
+                  status = text;
+                  lastRx = 0;
+                  lastTx = 0;
+                  rx = 0;
+                  tx = 0;
+                  rxSpeed = 0;
+                  txSpeed = 0;
+                  since = SystemClock.elapsedRealtime();
+                  main.removeCallbacks(tick);
+                  main.postDelayed(tick, 1000);
+                  new Thread(() -> {
+                      try {
+                          started.waitFor();
+                      } catch (InterruptedException e) {
+                          return;
+                      }
+                      main.post(() -> {
+                          if (current == generation) {
+                              shutdown("VPN-клиент остановился. Включите ещё раз.");
+                          }
+                      });
+                  }).start();
+              }
+
+              private void fail(int current, String message) {
+                  main.post(() -> {
+                      if (current == generation) {
+                          shutdown(message);
+                      }
+                  });
+              }
+
+              private String lastError() {
+                  String found = "";
+                  try {
+                      File log = new File(getFilesDir(), "core/core.log");
+                      for (String line : Files.readAllLines(log.toPath(), StandardCharsets.UTF_8)) {
+                          if (line.contains("error") || line.contains("fatal")) {
+                              found = line;
+                          }
+                      }
+                  } catch (IOException ignored) {
+                      // журнала нет
+                  }
+                  return found.length() > 160 ? found.substring(found.length() - 160) : found;
+              }
+
+              private void startTunnel() throws Exception {
+                  if (tun != null) {
+                      return;
+                  }
+                  Builder builder = new Builder()
+                          .setSession("Комета VPN")
+                          .setMtu(8500)
+                          .addAddress("198.18.0.1", 32)
+                          .addAddress("fc00::1", 128)
+                          .addRoute("0.0.0.0", 0)
+                          .addRoute("::", 0)
+                          .addDisallowedApplication(getPackageName())
+                          .setBlocking(false);
+                  for (String server : Sub.dns(dnsKey())) {
+                      builder.addDnsServer(server);
+                  }
+                  // приложения, которые пользователь пустил мимо VPN
+                  for (String pkg : prefs.getString("bypass", "").split(",")) {
+                      if (!pkg.isEmpty()) {
+                          try {
+                              builder.addDisallowedApplication(pkg);
+                          } catch (PackageManager.NameNotFoundException ignored) {
+                              // приложение удалили
+                          }
+                      }
+                  }
+                  tun = builder.establish();
+                  if (tun == null) {
+                      throw new IllegalStateException("нет разрешения на VPN");
+                  }
+                  File config = new File(getFilesDir(), "tunnel.yml");
+                  String text = "tunnel:\n  mtu: 8500\n"
+                          + "socks5:\n  address: 127.0.0.1\n  port: 1080\n  udp: 'udp'\n";
+                  Files.write(config.toPath(), text.getBytes(StandardCharsets.UTF_8));
+                  TProxyService.TProxyStartService(config.getAbsolutePath(), tun.getFd());
+              }
+
+              private synchronized void stopProxy() {
+                  Process old = proxy;
+                  proxy = null;
+                  if (old != null) {
+                      old.destroy();
+                      try {
+                          if (!old.waitFor(2, TimeUnit.SECONDS)) {
+                              old.destroyForcibly();
+                          }
+                      } catch (InterruptedException e) {
+                          Thread.currentThread().interrupt();
+                      }
+                  }
+              }
+
+              private void closeAll() {
+                  generation++;
+                  main.removeCallbacks(tick);
+                  rxSpeed = 0;
+                  txSpeed = 0;
+                  stopProxy();
+                  if (tun != null) {
+                      TProxyService.TProxyStopService();
+                      try {
+                          tun.close();
+                      } catch (IOException ignored) {
+                      }
+                      tun = null;
+                  }
+                  running = false;
+                  busy = false;
+              }
+
+              private void shutdown(String message) {
+                  closeAll();
+                  status = message;
+                  stopForeground(true);
+                  stopSelf();
+              }
+
+              private Notification notification() {
+                  NotificationManager manager = getSystemService(NotificationManager.class);
+                  manager.createNotificationChannel(
+                          new NotificationChannel("vpn", "VPN", NotificationManager.IMPORTANCE_LOW));
+                  PendingIntent open = PendingIntent.getActivity(this, 0,
+                          new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
+                  PendingIntent stop = PendingIntent.getService(this, 1,
+                          new Intent(this, KometaService.class).setAction("stop"), PendingIntent.FLAG_IMMUTABLE);
+                  Notification.Action off = new Notification.Action.Builder(
+                          Icon.createWithResource(this, R.drawable.icon), "Отключить", stop).build();
+                  return new Notification.Builder(this, "vpn")
+                          .setSmallIcon(R.drawable.icon)
+                          .setContentTitle("Комета VPN")
+                          .setContentText("VPN работает")
+                          .setContentIntent(open)
+                          .addAction(off)
+                          .build();
+              }
+
+              @Override
+              public void onRevoke() {
+                  shutdown("VPN отключён системой");
+              }
+
+              @Override
+              public void onDestroy() {
+                  closeAll();
+                  super.onDestroy();
+              }
+          }
+          KOMETA_EOF
+          mkdir -p "$(dirname app/src/main/java/app/kometa/vpn/MainActivity.java)"
+          cat > app/src/main/java/app/kometa/vpn/MainActivity.java <<'KOMETA_EOF'
+          package app.kometa.vpn;
+
+          import android.accounts.AccountManager;
+          import android.app.Activity;
+          import android.content.ActivityNotFoundException;
+          import android.content.ClipData;
+          import android.content.ClipboardManager;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.content.pm.PackageManager;
+          import android.content.pm.ResolveInfo;
+          import android.net.Uri;
+          import android.net.VpnService;
+          import android.os.Bundle;
+          import android.os.SystemClock;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.ValueCallback;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebView;
+
+          import org.json.JSONArray;
+          import org.json.JSONException;
+          import org.json.JSONObject;
+
+          import java.io.File;
+          import java.io.IOException;
+          import java.net.InetSocketAddress;
+          import java.net.Proxy;
+          import java.util.ArrayList;
+          import java.util.HashSet;
+          import java.util.List;
+          import java.util.Locale;
+          import java.util.Set;
+          import java.util.concurrent.ConcurrentHashMap;
+          import java.util.concurrent.CountDownLatch;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+          import java.util.concurrent.TimeUnit;
+
+          public class MainActivity extends Activity {
+              private static final Object LOCK = new Object();
+
+              private WebView web;
+              private Intent pending;
+              private SharedPreferences prefs;
+              private final ConcurrentHashMap<String, Integer> pings = new ConcurrentHashMap<>();
+              private volatile boolean pinging;
+              private volatile boolean canBack;
+              private volatile String listError = "";
+              private volatile String note = "";
+              private volatile int noteId;
+              private volatile String ipText = "";
+              /** Ответ на выбор фото из галереи (аватарка). */
+              private ValueCallback<Uri[]> chooser;
+
+              @Override
+              protected void onCreate(Bundle saved) {
+                  super.onCreate(saved);
+                  prefs = getSharedPreferences("kometa", MODE_PRIVATE);
+                  web = new WebView(this);
+                  web.getSettings().setJavaScriptEnabled(true);
+                  web.getSettings().setDomStorageEnabled(true);
+                  web.addJavascriptInterface(new Bridge(), "Kometa");
+                  web.setWebChromeClient(new WebChromeClient() {
+                      @Override
+                      public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback,
+                                                       FileChooserParams params) {
+                          if (chooser != null) {
+                              chooser.onReceiveValue(null);
+                          }
+                          chooser = callback;
+                          try {
+                              startActivityForResult(params.createIntent(), 3);
+                          } catch (ActivityNotFoundException e) {
+                              chooser = null;
+                              callback.onReceiveValue(null);
+                              return false;
+                          }
+                          return true;
+                      }
+                  });
+                  web.loadUrl("file:///android_asset/index.html");
+                  setContentView(web);
+                  if (saved == null) {
+                      handleView(getIntent());
+                  }
+              }
+
+              @Override
+              protected void onNewIntent(Intent intent) {
+                  super.onNewIntent(intent);
+                  setIntent(intent);
+                  handleView(intent);
+              }
+
+              /** vless://, vmess://… нажатые в браузере или мессенджере. */
+              private void handleView(Intent intent) {
+                  if (intent != null && Intent.ACTION_VIEW.equals(intent.getAction())) {
+                      Uri data = intent.getData();
+                      if (data != null) {
+                          importText(data.toString());
+                      }
+                  }
+              }
+
+              @Override
+              public void onBackPressed() {
+                  if (canBack) {
+                      web.evaluateJavascript("goBack()", null);
+                  } else {
+                      super.onBackPressed();
+                  }
+              }
+
+              @Override
+              protected void onActivityResult(int request, int result, Intent data) {
+                  super.onActivityResult(request, result, data);
+                  if (request == 3) {
+                      if (chooser != null) {
+                          chooser.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(result, data));
+                          chooser = null;
+                      }
+                  } else if (request == 1 && result == RESULT_OK && pending != null) {
+                      startForegroundService(pending);
+                  } else if (request == 1) {
+                      KometaService.status = "Вы не разрешили VPN";
+                  } else if (request == 2 && result == RESULT_OK && data != null) {
+                      prefs.edit()
+                              .putString("account", data.getStringExtra(AccountManager.KEY_ACCOUNT_NAME))
+                              .apply();
+                  }
+              }
+
+              private void stopVpn() {
+                  startService(new Intent(this, KometaService.class).setAction("stop"));
+              }
+
+              private synchronized void say(String text) {
+                  note = text;
+                  noteId++;
+              }
+
+              private static int merge(List<String> all, List<String> fresh) {
+                  int added = 0;
+                  for (String link : fresh) {
+                      if (!all.contains(link)) {
+                          all.add(link);
+                          added++;
+                      }
+                  }
+                  return added;
+              }
+
+              /** Разбирает всё, что вставил пользователь: подписки, ссылки серверов, happ://add/… */
+              private void importText(String text) {
+                  new Thread(() -> {
+                      say("Загружаю…");
+                      Sub.Found found = Sub.extract(text);
+                      if (found.links.isEmpty() && found.urls.isEmpty()) {
+                          say(found.encrypted
+                                  ? "Зашифрованные ссылки happ://crypt открывает только сам Happ. Вставьте обычную ссылку подписки или vless://…"
+                                  : found.insecure ? "Нужна ссылка https://" : "В тексте нет ссылок на серверы");
+                          return;
+                      }
+                      List<String> fresh = new ArrayList<>(found.links);
+                      List<String> goodUrls = new ArrayList<>();
+                      int bad = 0;
+                      for (String url : found.urls) {
+                          try {
+                              List<String> got = Sub.parse(Sub.download(url));
+                              if (got.isEmpty()) {
+                                  bad++;
+                              } else {
+                                  goodUrls.add(url);
+                                  fresh.addAll(got);
+                              }
+                          } catch (IOException e) {
+                              bad++;
+                          }
+                      }
+                      int added = 0;
+                      synchronized (LOCK) {
+                          try {
+                              List<String> all = Sub.read(getFilesDir());
+                              added = merge(all, fresh);
+                              Sub.write(getFilesDir(), all);
+                              if (!goodUrls.isEmpty()) {
+                                  List<String> subs = Sub.readList(getFilesDir(), "subs.txt");
+                                  merge(subs, goodUrls);
+                                  Sub.writeList(getFilesDir(), "subs.txt", subs);
+                              }
+                          } catch (IOException e) {
+                              say("Не удалось сохранить серверы");
+                              return;
+                          }
+                      }
+                      String msg = added > 0 ? "Добавлено серверов: " + added : "Новых серверов нет";
+                      if (bad > 0) {
+                          msg += "; ссылок не открылось: " + bad;
+                      }
+                      say(msg);
+                  }).start();
+              }
+
+              private void updateSubs() {
+                  new Thread(() -> {
+                      List<String> subs = Sub.readList(getFilesDir(), "subs.txt");
+                      if (subs.isEmpty()) {
+                          say("Нет сохранённых подписок. Добавьте ссылку https://…");
+                          return;
+                      }
+                      say("Обновляю подписки: " + subs.size() + "…");
+                      List<String> fresh = new ArrayList<>();
+                      int bad = 0;
+                      for (String url : subs) {
+                          try {
+                              List<String> got = Sub.parse(Sub.download(url));
+                              if (got.isEmpty()) {
+                                  bad++;
+                              } else {
+                                  fresh.addAll(got);
+                              }
+                          } catch (IOException e) {
+                              bad++;
+                          }
+                      }
+                      int added = 0;
+                      synchronized (LOCK) {
+                          try {
+                              List<String> all = Sub.read(getFilesDir());
+                              added = merge(all, fresh);
+                              Sub.write(getFilesDir(), all);
+                          } catch (IOException e) {
+                              say("Не удалось сохранить серверы");
+                              return;
+                          }
+                      }
+                      say("Подписки обновлены, новых серверов: " + added
+                              + (bad > 0 ? "; не открылось: " + bad : ""));
+                  }).start();
+              }
+
+              private String linkAt(int index) {
+                  List<String> all = Sub.read(getFilesDir());
+                  return index >= 0 && index < all.size() ? all.get(index) : "";
+              }
+
+              private void copy(String text) {
+                  runOnUiThread(() -> {
+                      ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                      cm.setPrimaryClip(ClipData.newPlainText("Kometa", text));
+                  });
+              }
+
+              private void share(String text) {
+                  runOnUiThread(() -> {
+                      Intent send = new Intent(Intent.ACTION_SEND)
+                              .setType("text/plain")
+                              .putExtra(Intent.EXTRA_TEXT, text);
+                      startActivity(Intent.createChooser(send, null));
+                  });
+              }
+
+              private class Bridge {
+                  @JavascriptInterface
+                  public void connect(String region) {
+                      runOnUiThread(() -> {
+                          pending = new Intent(MainActivity.this, KometaService.class)
+                                  .putExtra("region", region);
+                          Intent ask = VpnService.prepare(MainActivity.this);
+                          if (ask != null) {
+                              startActivityForResult(ask, 1);
+                          } else {
+                              startForegroundService(pending);
+                          }
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void disconnect() {
+                      runOnUiThread(() -> stopVpn());
+                  }
+
+                  /** Системное окно выбора Google-аккаунта на телефоне. Пароль не передаётся. */
+                  @JavascriptInterface
+                  public void pickAccount() {
+                      runOnUiThread(() -> {
+                          try {
+                              startActivityForResult(AccountManager.newChooseAccountIntent(
+                                      null, null, new String[]{"com.google"}, null, null, null, null), 2);
+                          } catch (ActivityNotFoundException e) {
+                              say("На телефоне нет сервисов Google");
+                          }
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void logout() {
+                      prefs.edit().remove("account").apply();
+                      runOnUiThread(() -> stopVpn());
+                  }
+
+                  @JavascriptInterface
+                  public void exit() {
+                      runOnUiThread(() -> {
+                          stopVpn();
+                          finishAndRemoveTask();
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void canBack(boolean value) {
+                      canBack = value;
+                  }
+
+                  // ---------- ссылки и серверы ----------
+
+                  @JavascriptInterface
+                  public void addLink(String text) {
+                      importText(text);
+                  }
+
+                  /** Текст из буфера обмена (пустая строка, если там ничего нет). */
+                  @JavascriptInterface
+                  public String clipboard() {
+                      final String[] out = {""};
+                      final CountDownLatch done = new CountDownLatch(1);
+                      runOnUiThread(() -> {
+                          try {
+                              ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                              ClipData clip = cm.getPrimaryClip();
+                              if (clip != null && clip.getItemCount() > 0) {
+                                  CharSequence t = clip.getItemAt(0).coerceToText(MainActivity.this);
+                                  if (t != null) {
+                                      out[0] = t.toString();
+                                  }
+                              }
+                          } catch (RuntimeException ignored) {
+                              // буфер недоступен
+                          }
+                          done.countDown();
+                      });
+                      try {
+                          done.await(1, TimeUnit.SECONDS);
+                      } catch (InterruptedException ignored) {
+                          Thread.currentThread().interrupt();
+                      }
+                      return out[0];
+                  }
+
+                  @JavascriptInterface
+                  public void renameServer(int index, String name) {
+                      synchronized (LOCK) {
+                          String link = linkAt(index);
+                          if (!link.isEmpty()) {
+                              try {
+                                  Sub.rename(getFilesDir(), link, name);
+                              } catch (IOException e) {
+                                  say("Не удалось переименовать");
+                              }
+                          }
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public void deleteServer(int index) {
+                      synchronized (LOCK) {
+                          try {
+                              List<String> all = Sub.read(getFilesDir());
+                              if (index < 0 || index >= all.size()) {
+                                  return;
+                              }
+                              String link = all.remove(index);
+                              Sub.write(getFilesDir(), all);
+                              Sub.rename(getFilesDir(), link, "");
+                              pings.remove(link);
+                          } catch (IOException e) {
+                              say("Не удалось удалить сервер");
+                          }
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public void copyServer(int index) {
+                      String link = linkAt(index);
+                      if (!link.isEmpty()) {
+                          copy(link);
+                          say("Ссылка скопирована");
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public void shareServer(int index) {
+                      String link = linkAt(index);
+                      if (!link.isEmpty()) {
+                          share(link);
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public void shareAll() {
+                      List<String> all = Sub.read(getFilesDir());
+                      if (all.isEmpty()) {
+                          say("Список серверов пуст");
+                      } else {
+                          share(String.join("\n", all));
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public void removeLinks() {
+                      synchronized (LOCK) {
+                          for (String name : new String[]{"links.txt", "subs.txt", "names.json"}) {
+                              new File(getFilesDir(), name).delete();
+                          }
+                      }
+                      pings.clear();
+                      say("Мои серверы удалены");
+                      runOnUiThread(() -> stopVpn());
+                  }
+
+                  @JavascriptInterface
+                  public void updateSubs() {
+                      MainActivity.this.updateSubs();
+                  }
+
+                  @JavascriptInterface
+                  public void pingAll() {
+                      if (pinging) {
+                          return;
+                      }
+                      pinging = true;
+                      new Thread(() -> {
+                          ExecutorService pool = Executors.newFixedThreadPool(6);
+                          try {
+                              List<String> links = Sub.read(getFilesDir());
+                              if (links.isEmpty()) {
+                                  say("Нет своих серверов. Вставьте ссылку из Happ");
+                                  return;
+                              }
+                              pings.clear();
+                              for (String link : links) {
+                                  pool.execute(() -> pings.put(link, Sub.ping(link)));
+                              }
+                              pool.shutdown();
+                              pool.awaitTermination(30, TimeUnit.SECONDS);
+                          } catch (InterruptedException ignored) {
+                              Thread.currentThread().interrupt();
+                          } finally {
+                              pool.shutdownNow();
+                              pinging = false;
+                          }
+                      }).start();
+                  }
+
+                  /** Какой IP видит интернет: через VPN, если он включён. */
+                  @JavascriptInterface
+                  public void myIp() {
+                      new Thread(() -> {
+                          ipText = "…";
+                          boolean viaVpn = KometaService.running;
+                          try {
+                              Proxy proxy = viaVpn
+                                      ? new Proxy(Proxy.Type.SOCKS, new InetSocketAddress("127.0.0.1", 1080))
+                                      : null;
+                              JSONObject o = new JSONObject(Sub.fetch("https://ipwho.is/", Sub.AGENT, proxy));
+                              String place = o.optString("country", "");
+                              String city = o.optString("city", "");
+                              ipText = o.getString("ip")
+                                      + (place.isEmpty() ? "" : " · " + (city.isEmpty() ? "" : city + ", ") + place)
+                                      + (viaVpn ? " (через VPN)" : " (без VPN)");
+                          } catch (IOException | JSONException e) {
+                              ipText = "Не удалось узнать IP";
+                          }
+                      }).start();
+                  }
+
+                  // ---------- настройки ----------
+
+                  @JavascriptInterface
+                  public String pref(String key, String fallback) {
+                      return prefs.getString(key, fallback);
+                  }
+
+                  @JavascriptInterface
+                  public void setPref(String key, String value) {
+                      prefs.edit().putString(key, value).apply();
+                  }
+
+                  /** Установленные приложения: [{"p":"пакет","n":"название"}]. */
+                  @JavascriptInterface
+                  public String apps() {
+                      JSONArray out = new JSONArray();
+                      try {
+                          PackageManager pm = getPackageManager();
+                          Intent main = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+                          List<String[]> list = new ArrayList<>();
+                          Set<String> seen = new HashSet<>();
+                          for (ResolveInfo info : pm.queryIntentActivities(main, 0)) {
+                              String pkg = info.activityInfo.packageName;
+                              if (!pkg.equals(getPackageName()) && seen.add(pkg)) {
+                                  list.add(new String[]{pkg, String.valueOf(info.loadLabel(pm))});
+                              }
+                          }
+                          list.sort((a, b) -> a[1].toLowerCase(Locale.ROOT).compareTo(b[1].toLowerCase(Locale.ROOT)));
+                          for (String[] a : list) {
+                              out.put(new JSONObject().put("p", a[0]).put("n", a[1]));
+                          }
+                      } catch (RuntimeException | JSONException ignored) {
+                          // список приложений недоступен
+                      }
+                      return out.toString();
+                  }
+
+                  @JavascriptInterface
+                  public void refresh() {
+                      new Thread(() -> {
+                          try {
+                              Gate.load(true);
+                              listError = "";
+                          } catch (IOException e) {
+                              listError = "Список серверов не загрузился. Возможно, vpngate.net заблокирован в вашей сети.";
+                          }
+                      }).start();
+                  }
+
+                  @JavascriptInterface
+                  public String state() {
+                      try {
+                          File dir = getFilesDir();
+                          JSONObject names = Sub.names(dir);
+                          JSONArray servers = new JSONArray();
+                          JSONArray ping = new JSONArray();
+                          for (String link : Sub.read(dir)) {
+                              servers.put(Sub.title(names, link));
+                              Integer p = pings.get(link);
+                              ping.put(p == null ? -3 : p);
+                          }
+                          boolean on = KometaService.running;
+                          return new JSONObject()
+                                  .put("on", on)
+                                  .put("busy", KometaService.busy)
+                                  .put("region", KometaService.region)
+                                  .put("status", KometaService.status)
+                                  .put("error", listError)
+                                  .put("note", note)
+                                  .put("noteId", noteId)
+                                  .put("account", prefs.getString("account", ""))
+                                  .put("servers", servers)
+                                  .put("pings", ping)
+                                  .put("pinging", pinging)
+                                  .put("ip", ipText)
+                                  .put("rx", KometaService.rx)
+                                  .put("tx", KometaService.tx)
+                                  .put("rxSpeed", KometaService.rxSpeed)
+                                  .put("txSpeed", KometaService.txSpeed)
+                                  .put("seconds", on ? (SystemClock.elapsedRealtime() - KometaService.since) / 1000 : 0)
+                                  .put("counts", new JSONObject(Gate.counts()))
+                                  .toString();
+                      } catch (JSONException e) {
+                          return "{}";
+                      }
+                  }
+              }
+          }
+          KOMETA_EOF
+
+      - name: Интерфейс
+        run: |
+          set -euo pipefail
+          mkdir -p "$(dirname app/src/main/assets/index.html)"
+          cat > app/src/main/assets/index.html <<'KOMETA_EOF'
+          <!doctype html>
+          <html lang="ru">
+          <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1">
+          <title>Комета VPN</title>
+          <style>
+          :root{--bg:#fff;--on:#111;--card:#f1f1f1;--pri:#000;--onpri:#fff;--sel:#dcdcdc;--line:#777;--ok:#1b8a3f;--warn:#a85f00;--bad:#c62828}
+          body.dark{--bg:#000;--on:#eee;--card:#161616;--pri:#fff;--onpri:#000;--sel:#333;--line:#888;--ok:#4cd07d;--warn:#f2b441;--bad:#ff6b6b}
+          *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+          body{margin:0;background:var(--bg);color:var(--on);font:16px Roboto,system-ui,sans-serif}
+          main{max-width:440px;margin:auto;padding:16px 16px 118px}
+          header{display:flex;align-items:center;gap:10px}
+          h1{font-size:22px;font-weight:500;flex:1;margin:0}
+          h1 small{font-size:12px;opacity:.6;margin-inline-start:6px}
+          button{font:inherit;color:inherit;border:0;cursor:pointer}
+          .icon{width:48px;height:48px;border-radius:50%;background:var(--card);display:grid;place-items:center;flex:none}
+          #power{display:grid;place-items:center;width:148px;height:148px;margin:24px auto 14px;border-radius:44px;background:var(--card);transition:.3s}
+          #power.on{background:var(--pri);color:var(--onpri);border-radius:50%}
+          #power.busy{animation:pulse 1s infinite alternate}
+          @keyframes pulse{to{opacity:.4}}
+          #status{text-align:center;min-height:24px;margin:0 0 10px;overflow-wrap:anywhere}
+          #stats{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin:0 0 10px}
+          #stats div{background:var(--card);border-radius:16px;padding:8px 6px;text-align:center}
+          #stats b{display:block;font-size:15px;font-weight:500}
+          #stats small{display:block;font-size:11px;opacity:.65;min-height:14px}
+          #ipline{min-height:18px;margin:0 0 6px}
+          .listhead{display:flex;align-items:center;justify-content:space-between;margin:14px 4px 4px}
+          .listhead h3{margin:0;font-size:14px;font-weight:500;opacity:.65;text-transform:uppercase;letter-spacing:.04em}
+          .mini{width:40px;height:40px;border-radius:50%;background:var(--card);display:grid;place-items:center}
+          .region{display:flex;align-items:center;gap:14px;width:100%;padding:14px 16px;margin:8px 0;border-radius:20px;background:var(--card);text-align:start;cursor:pointer}
+          .region.sel{background:var(--sel);box-shadow:inset 0 0 0 2px var(--pri)}
+          .region span{flex:1;overflow-wrap:anywhere}
+          .region svg{border-radius:6px;flex:none}
+          .region small{font-size:13px;opacity:.8;white-space:nowrap}
+          .region small.good{color:var(--ok);opacity:1}.region small.mid{color:var(--warn);opacity:1}.region small.bad{color:var(--bad);opacity:1}
+          .dots{width:36px;height:36px;margin:-8px -8px -8px 0;border-radius:50%;background:transparent;display:grid;place-items:center;flex:none}
+          .dots svg{border-radius:0}
+          .tonal{display:flex;gap:8px;align-items:center;justify-content:center;width:100%;padding:13px;margin-top:8px;border-radius:99px;background:var(--sel)}
+          .main{background:var(--pri);color:var(--onpri)}
+          .danger{color:var(--bad)}
+          .hint{font-size:13px;opacity:.7;text-align:center}
+          #bar{position:fixed;left:0;right:0;bottom:0;z-index:3;display:flex;justify-content:center;gap:4px;padding:8px 8px 10px;background:var(--bg);border-top:1px solid var(--sel)}
+          #bar button{flex:1;max-width:86px;display:flex;flex-direction:column;align-items:center;gap:4px;padding:8px 2px;border-radius:16px;background:transparent;font-size:11px;line-height:1.1}
+          #bar button:active{background:var(--sel)}
+          #bar .accent{background:var(--pri);color:var(--onpri)}
+          #bar .accent:active{background:var(--pri);opacity:.8}
+          #toast{position:fixed;left:16px;right:16px;bottom:96px;z-index:60;max-width:420px;margin:auto;padding:12px 16px;border-radius:16px;background:var(--pri);color:var(--onpri);text-align:center;opacity:0;pointer-events:none;transform:translateY(8px);transition:.25s;overflow-wrap:anywhere}
+          #toast.show{opacity:1;transform:none}
+          dialog{width:min(92vw,400px);max-height:90vh;border:1px solid var(--sel);border-radius:28px;padding:22px;background:var(--bg);color:var(--on)}
+          dialog::backdrop{background:#0009}
+          h2{font-size:22px;font-weight:400;margin:0 0 12px}
+          input,select,textarea{width:100%;margin:6px 0 10px;padding:12px;border:1px solid var(--line);border-radius:12px;background:var(--bg);color:inherit;font:inherit}
+          .two{display:flex;gap:8px}
+          .two .tonal{margin-top:0}
+          .row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 0}
+          #login{position:fixed;inset:0;z-index:50;background:var(--bg);display:flex;flex-direction:column;justify-content:center;align-items:center;padding:24px;text-align:center}
+          #login>*{max-width:360px;width:100%}
+          #login>svg{width:96px;height:96px}
+          .gbtn{background:var(--bg);border:1px solid var(--line);font-weight:500}
+          .gbtn svg{flex:none}
+          .page{position:fixed;inset:0;z-index:20;background:var(--bg);display:flex;flex-direction:column}
+          .page .bar{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--sel)}
+          .page .bar h2{margin:0;font-size:20px;font-weight:500}
+          .page .scroll{flex:1;overflow-y:auto}
+          .wrap{max-width:560px;margin:auto;padding:8px 16px 40px}
+          h4{margin:20px 4px 8px;font-size:13px;font-weight:500;opacity:.65;text-transform:uppercase;letter-spacing:.04em}
+          .card{background:var(--card);border-radius:20px;padding:4px 16px}
+          .card>*+*{border-top:1px solid var(--sel)}
+          .card .row,.item{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;padding:14px 0;text-align:start;background:none;margin:0;min-height:52px}
+          .card select{width:auto;max-width:58%;margin:0;padding:8px}
+          .card .two{padding:12px 0}
+          .item small{opacity:.65;margin-inline-start:auto}
+          .card.profile>*+*{border-top:0}
+          .profile{display:flex;align-items:center;gap:14px;padding:14px 16px;width:100%;text-align:start}
+          .avatar{width:48px;height:48px;border-radius:50%;background:var(--pri);color:var(--onpri);display:grid;place-items:center;font-size:20px;flex:none}
+          .sw{-webkit-appearance:none;appearance:none;width:46px;height:26px;margin:0;padding:0;border:0;border-radius:13px;background:var(--line);position:relative;flex:none;transition:.2s}
+          .sw::after{content:"";position:absolute;top:3px;left:3px;width:20px;height:20px;border-radius:50%;background:var(--bg);transition:.2s}
+          .sw:checked{background:var(--pri)}
+          .sw:checked::after{left:23px}
+          [dir=rtl] .sw::after{left:auto;right:3px}[dir=rtl] .sw:checked::after{right:23px;left:auto}
+          .approw{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 4px;border-bottom:1px solid var(--sel)}
+          .approw span{min-width:0;overflow-wrap:anywhere}.approw b{display:block;font-weight:400}.approw small{display:block;opacity:.55;font-size:12px}
+          #savedtitle{text-align:start;margin:14px 4px 4px}
+          #saved{margin:0 0 10px;max-height:34vh;overflow-y:auto}
+          .acc{display:flex;align-items:center;gap:12px;width:100%;padding:10px 12px;margin:6px 0;border-radius:20px;background:var(--card);text-align:start;cursor:pointer}
+          .acc span{flex:1;min-width:0;overflow-wrap:anywhere}.acc b{display:block;font-weight:500}.acc small{display:block;opacity:.65;font-size:12px}
+          .acc .x{width:36px;height:36px;border-radius:50%;background:transparent;display:grid;place-items:center;flex:none;opacity:.7}
+          .avatar{background-size:cover;background-position:center}
+          .avatar.sm{width:44px;height:44px;font-size:18px}
+          .hava{width:44px;height:44px;font-size:18px;padding:0}
+          .avpick{position:relative;width:96px;height:96px;margin:8px auto 4px;padding:0;border-radius:50%;background:var(--card) center/cover no-repeat;display:grid;place-items:center;font-size:36px}
+          .avpick b{font-weight:400}
+          .avpick i{position:absolute;right:-2px;bottom:-2px;width:34px;height:34px;border-radius:50%;background:var(--pri);color:var(--onpri);display:grid;place-items:center}
+          .linkbtn{display:block;margin:0 auto 6px;padding:6px;background:none;font-size:13px;opacity:.75;text-decoration:underline}
+          [hidden]{display:none!important}
+          </style>
+          </head>
+          <body>
+          <section id="login">
+           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="16" cy="8" r="4" fill="currentColor"/><path d="M11 9 3 17M13 13l-6 7M9 6 4 9"/></svg>
+           <h2>Комета VPN</h2>
+           <h4 id="savedtitle" data-x="acc_saved" hidden></h4>
+           <div id="saved" hidden></div>
+           <button class="tonal gbtn" id="pick"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="10" r="3.2"/><path d="M5.8 18.4c1.6-2.3 3.6-3.4 6.2-3.4s4.6 1.1 6.2 3.4"/></svg><span data-t="8"></span></button>
+           <div id="namebox" hidden>
+            <button class="avpick" id="avbtn" aria-label="Фото"><b></b><i><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg></i></button>
+            <button class="linkbtn" id="avdel" data-x="photo_rm" hidden></button>
+            <p id="mail" class="hint"></p>
+            <label><span data-t="9"></span><input id="name" maxlength="30"></label>
+            <button class="tonal main" id="go" data-t="10"></button>
+            <button class="tonal" id="gocancel" data-x="cancel"></button>
+           </div>
+           <p class="hint" id="lnote"></p>
+          </section>
+
+          <main>
+          <header>
+           <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="16" cy="8" r="4" fill="currentColor"/><path d="M11 9 3 17M13 13l-6 7M9 6 4 9"/></svg>
+           <h1>Комета VPN<small class="ver"></small></h1>
+           <button class="avatar hava" id="hava" aria-label="Профиль"></button>
+           <button class="icon" id="gear" aria-label="Настройки"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3.2"/><circle cx="12" cy="12" r="7"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9 7 7M17 17l2.1 2.1M19.1 4.9 17 7M7 17l-2.1 2.1" stroke-linecap="round"/></svg></button>
+          </header>
+          <button id="power" aria-label="Включить или выключить"><svg width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 3v9M7 6.5a8 8 0 1 0 10 0"/></svg></button>
+          <p id="status"></p>
+          <div id="stats" hidden>
+           <div><small id="dtot"></small><b id="dl"></b><small>↓</small></div>
+           <div><small id="utot"></small><b id="ul"></b><small>↑</small></div>
+           <div><small>&nbsp;</small><b id="clock"></b><small>⏱</small></div>
+          </div>
+          <p id="ipline" class="hint"></p>
+          <div class="listhead"><h3 data-x="servers"></h3><button class="mini" id="refresh" aria-label="Обновить список"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2 6M20 4v7h-7"/></svg></button></div>
+          <div id="list"></div>
+          <p class="hint">Серверы стран предоставляют добровольцы VPN Gate и ведут журнал подключений. Не входите через них в банк и важные аккаунты.</p>
+          </main>
+
+          <nav id="bar">
+           <button class="accent" id="bpaste"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="4" width="14" height="17" rx="2.5"/><path d="M9 4.5h6v3H9zM9 12h6M9 16h4"/></svg><span data-x="paste"></span></button>
+           <button id="badd"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg><span data-x="add"></span></button>
+           <button id="bping"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg><span data-x="ping"></span></button>
+           <button id="bsubs"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 18h10a4 4 0 0 0 .5-8A6 6 0 0 0 6 9a4.5 4.5 0 0 0 1 9zM12 11v5M9.5 14l2.5 2.5 2.5-2.5"/></svg><span data-x="subs"></span></button>
+           <button id="bip"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21s7-6.2 7-11a7 7 0 1 0-14 0c0 4.8 7 11 7 11z"/><circle cx="12" cy="10" r="2.5"/></svg><span data-x="ip"></span></button>
+          </nav>
+          <div id="toast"></div>
+
+          <dialog id="linkbox">
+           <h2 data-t="11"></h2>
+           <textarea id="link" rows="4" placeholder="https://… / vless://… / happ://add/…" autocapitalize="off" spellcheck="false"></textarea>
+           <p class="hint" data-x="fmt"></p>
+           <div class="two"><button class="tonal" id="linkpaste" data-x="paste"></button><button class="tonal main" id="linkok" data-x="add"></button></div>
+           <button class="tonal" data-close>✕</button>
+          </dialog>
+          <dialog id="menu">
+           <h2 id="menutitle"></h2>
+           <input id="rn" maxlength="60">
+           <button class="tonal main" id="mname" data-x="save_name"></button>
+           <button class="tonal" id="mcopy" data-x="copy_link"></button>
+           <button class="tonal" id="mshare" data-x="share"></button>
+           <button class="tonal danger" id="mdel" data-x="del"></button>
+           <button class="tonal" data-close>✕</button>
+          </dialog>
+
+          <dialog id="profbox">
+           <h2 data-x="edit_profile"></h2>
+           <button class="avpick" id="avbtn2" aria-label="Фото"><b></b><i><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg></i></button>
+           <button class="linkbtn" id="avdel2" data-x="photo_rm" hidden></button>
+           <p id="pmail2" class="hint"></p>
+           <label><span data-t="9"></span><input id="name2" maxlength="30"></label>
+           <button class="tonal main" id="psave" data-x="save"></button>
+           <button class="tonal danger" id="pforget" data-x="forget"></button>
+           <button class="tonal" data-close>✕</button>
+          </dialog>
+          <input type="file" id="avfile" accept="image/*" hidden>
+
+          <section id="settings" class="page" hidden>
+           <div class="bar"><button class="icon" data-back aria-label="Назад"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M11 6l-6 6 6 6"/></svg></button><h2 data-t="0"></h2></div>
+           <div class="scroll"><div class="wrap">
+            <button class="card profile" id="pcard"><div class="avatar" id="ava"></div><div><b id="pname"></b><div class="hint" id="pmail" style="text-align:start"></div></div><span style="margin-inline-start:auto;opacity:.5">›</span></button>
+            <h4 data-x="sec_look"></h4>
+            <div class="card">
+             <div class="two"><button class="tonal" id="white" data-t="1"></button><button class="tonal" id="black" data-t="2"></button></div>
+             <label class="row"><span data-t="3"></span><select id="lang"></select></label>
+            </div>
+            <h4>VPN</h4>
+            <div class="card">
+             <label class="row"><span data-x="dns"></span><select id="dns"><option value="cf">Cloudflare</option><option value="google">Google</option><option value="adguard" data-x="adguard"></option><option value="quad9">Quad9</option></select></label>
+             <label class="row"><span data-x="auto"></span><input type="checkbox" class="sw" id="auto"></label>
+             <button class="item" id="openapps"><span data-x="split"></span><small id="appscount"></small><span>›</span></button>
+            </div>
+            <h4 data-x="sec_srv"></h4>
+            <div class="card">
+             <button class="item" id="s_subs" data-x="subs_update"></button>
+             <button class="item" id="s_share" data-x="share_all"></button>
+             <button class="item danger" id="s_del" data-x="del_all"></button>
+            </div>
+            <h4 data-x="sec_about"></h4>
+            <div class="card">
+             <div class="row"><span data-t="4"></span><b id="online">…</b></div>
+             <div class="row"><span data-t="7"></span><b>popai</b></div>
+             <div class="row"><span data-x="version"></span><b class="ver"></b></div>
+            </div>
+            <button class="tonal" id="logout" data-t="5"></button>
+            <button class="tonal" id="exit" data-t="6"></button>
+           </div></div>
+          </section>
+
+          <section id="apps" class="page" hidden>
+           <div class="bar"><button class="icon" data-back aria-label="Назад"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M11 6l-6 6 6 6"/></svg></button><h2 data-x="split"></h2></div>
+           <div class="scroll"><div class="wrap">
+            <p class="hint" data-x="split_hint"></p>
+            <input id="q" type="search" autocomplete="off">
+            <div id="applist"></div>
+           </div></div>
+          </section>
+
+          <script>
+          const $=id=>document.getElementById(id);
+          const VERSION='4.1';
+          const svg=b=>`<svg width="36" height="24" viewBox="0 0 36 24" aria-hidden="true">${b}</svg>`;
+          const rect=(c,y,h,x=0,w=36)=>`<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="${c}"/>`;
+          const R=[
+           ['USA','США',svg(rect('#fff',0,24)+[0,1,2,3,4,5,6].map(i=>rect('#b22234',i*3.7,1.85)).join('')+rect('#3c3b6e',0,13,0,16))],
+           ['Belarus','Беларусь',svg(rect('#c8313e',0,16)+rect('#4aa657',16,8)+rect('#fff',0,24,0,5)+'<path d="M2.5 1l2 3-2 3-2-3zm0 8l2 3-2 3-2-3zm0 8l2 3-2 3-2-3z" fill="#c8313e"/>')],
+           ['Germany','Германия',svg(rect('#000',0,8)+rect('#d00',8,8)+rect('#ffce00',16,8))],
+           ['India','Индия',svg(rect('#f93',0,8)+rect('#fff',8,8)+rect('#138808',16,8)+'<circle cx="18" cy="12" r="3" fill="none" stroke="#008" stroke-width="1"/>')],
+           ['Switzerland','Швейцария',svg(rect('#d52b1e',0,24)+rect('#fff',5,14,16,4)+rect('#fff',10,4,11,14))]
+          ];
+          const COUNTER_URL='__COUNTER_URL__';
+          const LANGS=`ru|Русский|Настройки|Белая|Чёрная|Язык|Сейчас в сети|Выйти из аккаунта|Выйти из приложения|Создатель|Выбрать Google-аккаунт|Ваше имя|Продолжить|Добавить ссылку|VPN включён|VPN выключен
+          en|English|Settings|White|Black|Language|Online now|Sign out|Exit app|Created by|Choose Google account|Your name|Continue|Add link|VPN on|VPN off
+          uk|Українська|Налаштування|Біла|Чорна|Мова|Зараз у мережі|Вийти з акаунта|Вийти з програми|Автор|Вибрати акаунт Google|Ваше ім’я|Продовжити|Додати посилання|VPN увімкнено|VPN вимкнено
+          be|Беларуская|Налады|Белая|Чорная|Мова|Зараз у сетцы|Выйсці з акаўнта|Выйсці з праграмы|Стваральнік|Выбраць акаўнт Google|Ваша імя|Працягнуць|Дадаць спасылку|VPN уключаны|VPN выключаны
+          kk|Қазақша|Баптаулар|Ақ|Қара|Тіл|Қазір желіде|Аккаунттан шығу|Қолданбадан шығу|Жасаған|Google аккаунтын таңдау|Атыңыз|Жалғастыру|Сілтеме қосу|VPN қосулы|VPN өшірулі
+          uz|Oʻzbekcha|Sozlamalar|Oq|Qora|Til|Hozir onlayn|Hisobdan chiqish|Ilovadan chiqish|Muallif|Google hisobini tanlash|Ismingiz|Davom etish|Havola qoʻshish|VPN yoqilgan|VPN oʻchirilgan
+          ky|Кыргызча|Жөндөөлөр|Ак|Кара|Тил|Азыр тармакта|Аккаунттан чыгуу|Колдонмодон чыгуу|Жараткан|Google аккаунтун тандоо|Атыңыз|Улантуу|Шилтеме кошуу|VPN күйүк|VPN өчүк
+          tg|Тоҷикӣ|Танзимот|Сафед|Сиёҳ|Забон|Ҳоло дар шабака|Баромад аз ҳисоб|Баромад аз барнома|Муаллиф|Интихоби ҳисоби Google|Номи шумо|Идома|Иловаи пайванд|VPN фаъол|VPN хомӯш
+          tk|Türkmençe|Sazlamalar|Ak|Gara|Dil|Häzir onlaýn|Hasapdan çykmak|Programmadan çykmak|Awtor|Google hasabyny saýlaň|Adyňyz|Dowam et|Salgy goş|VPN açyk|VPN ýapyk
+          az|Azərbaycanca|Ayarlar|Ağ|Qara|Dil|İndi onlayn|Hesabdan çıx|Tətbiqdən çıx|Yaradıcı|Google hesabı seçin|Adınız|Davam et|Keçid əlavə et|VPN açıqdır|VPN bağlıdır
+          hy|Հայերեն|Կարգավորումներ|Սպիտակ|Սև|Լեզու|Այժմ առցանց|Դուրս գալ հաշվից|Փակել հավելվածը|Հեղինակ|Ընտրել Google հաշիվ|Ձեր անունը|Շարունակել|Ավելացնել հղում|VPN-ը միացված է|VPN-ը անջատված է
+          ka|ქართული|პარამეტრები|თეთრი|შავი|ენა|ახლა ონლაინ|ანგარიშიდან გასვლა|აპიდან გასვლა|ავტორი|აირჩიეთ Google ანგარიში|თქვენი სახელი|გაგრძელება|ბმულის დამატება|VPN ჩართულია|VPN გამორთულია
+          de|Deutsch|Einstellungen|Weiß|Schwarz|Sprache|Jetzt online|Abmelden|App beenden|Erstellt von|Google-Konto wählen|Dein Name|Weiter|Link hinzufügen|VPN an|VPN aus
+          fr|Français|Paramètres|Blanc|Noir|Langue|En ligne|Se déconnecter|Quitter l’application|Créé par|Choisir un compte Google|Votre nom|Continuer|Ajouter un lien|VPN activé|VPN désactivé
+          es|Español|Ajustes|Blanco|Negro|Idioma|En línea ahora|Cerrar sesión|Salir de la app|Creado por|Elegir cuenta de Google|Tu nombre|Continuar|Añadir enlace|VPN activada|VPN desactivada
+          pt|Português|Configurações|Branco|Preto|Idioma|Online agora|Sair da conta|Fechar o app|Criado por|Escolher conta Google|Seu nome|Continuar|Adicionar link|VPN ligada|VPN desligada
+          it|Italiano|Impostazioni|Bianco|Nero|Lingua|Online ora|Esci dall’account|Chiudi l’app|Creato da|Scegli account Google|Il tuo nome|Continua|Aggiungi link|VPN attiva|VPN spenta
+          nl|Nederlands|Instellingen|Wit|Zwart|Taal|Nu online|Uitloggen|App sluiten|Gemaakt door|Google-account kiezen|Je naam|Doorgaan|Link toevoegen|VPN aan|VPN uit
+          pl|Polski|Ustawienia|Biały|Czarny|Język|Teraz online|Wyloguj się|Zamknij aplikację|Autor|Wybierz konto Google|Twoje imię|Dalej|Dodaj link|VPN włączony|VPN wyłączony
+          cs|Čeština|Nastavení|Bílá|Černá|Jazyk|Nyní online|Odhlásit se|Ukončit aplikaci|Autor|Vybrat účet Google|Vaše jméno|Pokračovat|Přidat odkaz|VPN zapnuta|VPN vypnuta
+          sk|Slovenčina|Nastavenia|Biela|Čierna|Jazyk|Teraz online|Odhlásiť sa|Ukončiť aplikáciu|Autor|Vybrať účet Google|Vaše meno|Pokračovať|Pridať odkaz|VPN zapnutá|VPN vypnutá
+          sl|Slovenščina|Nastavitve|Bela|Črna|Jezik|Trenutno na spletu|Odjava|Zapri aplikacijo|Avtor|Izberi račun Google|Vaše ime|Nadaljuj|Dodaj povezavo|VPN vklopljen|VPN izklopljen
+          hr|Hrvatski|Postavke|Bijela|Crna|Jezik|Sada na mreži|Odjava|Izlaz iz aplikacije|Autor|Odaberi Google račun|Vaše ime|Nastavi|Dodaj poveznicu|VPN uključen|VPN isključen
+          sr|Српски|Подешавања|Бела|Црна|Језик|Сада на мрежи|Одјави се|Изађи из апликације|Аутор|Изабери Google налог|Ваше име|Настави|Додај везу|VPN укључен|VPN искључен
+          bg|Български|Настройки|Бяла|Черна|Език|Сега онлайн|Изход от профила|Изход от приложението|Създател|Избор на профил в Google|Вашето име|Напред|Добави връзка|VPN е включен|VPN е изключен
+          mk|Македонски|Поставки|Бела|Црна|Јазик|Сега онлајн|Одјави се|Излези од апликацијата|Автор|Избери Google сметка|Вашето име|Продолжи|Додај врска|VPN вклучен|VPN исклучен
+          sq|Shqip|Cilësimet|E bardhë|E zezë|Gjuha|Në linjë tani|Dil nga llogaria|Mbyll aplikacionin|Krijuar nga|Zgjidh llogarinë Google|Emri juaj|Vazhdo|Shto lidhje|VPN ndezur|VPN fikur
+          ro|Română|Setări|Alb|Negru|Limba|Online acum|Deconectare|Închide aplicația|Creat de|Alege contul Google|Numele tău|Continuă|Adaugă link|VPN pornit|VPN oprit
+          hu|Magyar|Beállítások|Fehér|Fekete|Nyelv|Most online|Kijelentkezés|Kilépés az appból|Készítette|Google-fiók választása|Az Ön neve|Tovább|Link hozzáadása|VPN bekapcsolva|VPN kikapcsolva
+          el|Ελληνικά|Ρυθμίσεις|Λευκό|Μαύρο|Γλώσσα|Συνδεδεμένοι τώρα|Αποσύνδεση|Έξοδος από την εφαρμογή|Δημιουργός|Επιλογή λογαριασμού Google|Το όνομά σας|Συνέχεια|Προσθήκη συνδέσμου|VPN ενεργό|VPN ανενεργό
+          tr|Türkçe|Ayarlar|Beyaz|Siyah|Dil|Şu an çevrimiçi|Oturumu kapat|Uygulamadan çık|Yapan|Google hesabı seç|Adınız|Devam|Bağlantı ekle|VPN açık|VPN kapalı
+          da|Dansk|Indstillinger|Hvid|Sort|Sprog|Online nu|Log ud|Luk appen|Lavet af|Vælg Google-konto|Dit navn|Fortsæt|Tilføj link|VPN til|VPN fra
+          sv|Svenska|Inställningar|Vit|Svart|Språk|Online nu|Logga ut|Avsluta appen|Skapad av|Välj Google-konto|Ditt namn|Fortsätt|Lägg till länk|VPN på|VPN av
+          nb|Norsk|Innstillinger|Hvit|Svart|Språk|Pålogget nå|Logg ut|Avslutt appen|Laget av|Velg Google-konto|Navnet ditt|Fortsett|Legg til lenke|VPN på|VPN av
+          fi|Suomi|Asetukset|Valkoinen|Musta|Kieli|Paikalla nyt|Kirjaudu ulos|Sulje sovellus|Tekijä|Valitse Google-tili|Nimesi|Jatka|Lisää linkki|VPN päällä|VPN pois
+          is|Íslenska|Stillingar|Hvítt|Svart|Tungumál|Á netinu núna|Skrá út|Loka forriti|Höfundur|Velja Google-reikning|Nafnið þitt|Áfram|Bæta við tengli|VPN kveikt|VPN slökkt
+          et|Eesti|Seaded|Valge|Must|Keel|Praegu võrgus|Logi välja|Sulge rakendus|Autor|Vali Google'i konto|Sinu nimi|Jätka|Lisa link|VPN sees|VPN väljas
+          lv|Latviešu|Iestatījumi|Balta|Melna|Valoda|Tagad tiešsaistē|Izrakstīties|Aizvērt lietotni|Autors|Izvēlēties Google kontu|Jūsu vārds|Turpināt|Pievienot saiti|VPN ieslēgts|VPN izslēgts
+          lt|Lietuvių|Nustatymai|Balta|Juoda|Kalba|Dabar prisijungę|Atsijungti|Uždaryti programą|Autorius|Pasirinkti Google paskyrą|Jūsų vardas|Tęsti|Pridėti nuorodą|VPN įjungtas|VPN išjungtas
+          ca|Català|Configuració|Blanc|Negre|Idioma|En línia ara|Tanca la sessió|Surt de l’aplicació|Creat per|Tria un compte de Google|El teu nom|Continua|Afegeix enllaç|VPN activada|VPN desactivada
+          eu|Euskara|Ezarpenak|Zuria|Beltza|Hizkuntza|Orain konektatuta|Amaitu saioa|Irten aplikaziotik|Egilea|Aukeratu Google kontua|Zure izena|Jarraitu|Gehitu esteka|VPN piztuta|VPN itzalita
+          af|Afrikaans|Instellings|Wit|Swart|Taal|Nou aanlyn|Teken uit|Sluit toep|Geskep deur|Kies Google-rekening|Jou naam|Gaan voort|Voeg skakel by|VPN aan|VPN af
+          sw|Kiswahili|Mipangilio|Nyeupe|Nyeusi|Lugha|Mtandaoni sasa|Ondoka|Funga programu|Imeundwa na|Chagua akaunti ya Google|Jina lako|Endelea|Ongeza kiungo|VPN imewashwa|VPN imezimwa
+          am|አማርኛ|ቅንብሮች|ነጭ|ጥቁር|ቋንቋ|አሁን መስመር ላይ|ውጣ|መተግበሪያውን ዝጋ|ፈጣሪ|የGoogle መለያ ይምረጡ|ስምዎ|ቀጥል|አገናኝ አክል|VPN በርቷል|VPN ጠፍቷል
+          he|עברית|הגדרות|לבן|שחור|שפה|מחוברים עכשיו|התנתקות|יציאה מהאפליקציה|יוצר|בחירת חשבון Google|השם שלך|המשך|הוספת קישור|VPN פעיל|VPN כבוי
+          ar|العربية|الإعدادات|أبيض|أسود|اللغة|المتصلون الآن|تسجيل الخروج|إغلاق التطبيق|من إنشاء|اختر حساب Google|اسمك|متابعة|إضافة رابط|VPN يعمل|VPN متوقف
+          fa|فارسی|تنظیمات|سفید|سیاه|زبان|اکنون آنلاین|خروج از حساب|بستن برنامه|سازنده|انتخاب حساب Google|نام شما|ادامه|افزودن پیوند|VPN روشن|VPN خاموش
+          ur|اردو|ترتیبات|سفید|سیاہ|زبان|ابھی آن لائن|سائن آؤٹ|ایپ بند کریں|بنانے والا|Google اکاؤنٹ منتخب کریں|آپ کا نام|جاری رکھیں|لنک شامل کریں|VPN آن|VPN بند
+          hi|हिन्दी|सेटिंग|सफ़ेद|काला|भाषा|अभी ऑनलाइन|साइन आउट|ऐप बंद करें|निर्माता|Google खाता चुनें|आपका नाम|जारी रखें|लिंक जोड़ें|VPN चालू|VPN बंद
+          bn|বাংলা|সেটিংস|সাদা|কালো|ভাষা|এখন অনলাইনে|সাইন আউট|অ্যাপ বন্ধ করুন|নির্মাতা|Google অ্যাকাউন্ট বাছুন|আপনার নাম|চালিয়ে যান|লিঙ্ক যোগ করুন|VPN চালু|VPN বন্ধ
+          pa|ਪੰਜਾਬੀ|ਸੈਟਿੰਗਾਂ|ਚਿੱਟਾ|ਕਾਲਾ|ਭਾਸ਼ਾ|ਹੁਣ ਆਨਲਾਈਨ|ਸਾਈਨ ਆਊਟ|ਐਪ ਬੰਦ ਕਰੋ|ਨਿਰਮਾਤਾ|Google ਖਾਤਾ ਚੁਣੋ|ਤੁਹਾਡਾ ਨਾਮ|ਜਾਰੀ ਰੱਖੋ|ਲਿੰਕ ਜੋੜੋ|VPN ਚਾਲੂ|VPN ਬੰਦ
+          gu|ગુજરાતી|સેટિંગ્સ|સફેદ|કાળો|ભાષા|હમણાં ઑનલાઇન|સાઇન આઉટ|ઍપ બંધ કરો|બનાવનાર|Google એકાઉન્ટ પસંદ કરો|તમારું નામ|ચાલુ રાખો|લિંક ઉમેરો|VPN ચાલુ|VPN બંધ
+          mr|मराठी|सेटिंग्ज|पांढरा|काळा|भाषा|आता ऑनलाइन|साइन आउट|ॲप बंद करा|निर्माता|Google खाते निवडा|तुमचे नाव|पुढे|लिंक जोडा|VPN चालू|VPN बंद
+          ne|नेपाली|सेटिङ|सेतो|कालो|भाषा|अहिले अनलाइन|साइन आउट|एप बन्द गर्नुहोस्|निर्माता|Google खाता छान्नुहोस्|तपाईंको नाम|जारी राख्नुहोस्|लिङ्क थप्नुहोस्|VPN खुला|VPN बन्द
+          ta|தமிழ்|அமைப்புகள்|வெள்ளை|கருப்பு|மொழி|இப்போது ஆன்லைனில்|வெளியேறு|செயலியை மூடு|உருவாக்கியவர்|Google கணக்கைத் தேர்வுசெய்|உங்கள் பெயர்|தொடர்க|இணைப்பைச் சேர்|VPN இயக்கத்தில்|VPN அணைக்கப்பட்டது
+          te|తెలుగు|సెట్టింగ్‌లు|తెలుపు|నలుపు|భాష|ఇప్పుడు ఆన్‌లైన్‌లో|సైన్ అవుట్|యాప్ మూసివేయి|సృష్టికర్త|Google ఖాతా ఎంచుకోండి|మీ పేరు|కొనసాగించు|లింక్ జోడించు|VPN ఆన్|VPN ఆఫ్
+          kn|ಕನ್ನಡ|ಸೆಟ್ಟಿಂಗ್‌ಗಳು|ಬಿಳಿ|ಕಪ್ಪು|ಭಾಷೆ|ಈಗ ಆನ್‌ಲೈನ್|ಸೈನ್ ಔಟ್|ಆ್ಯಪ್ ಮುಚ್ಚಿ|ರಚಿಸಿದವರು|Google ಖಾತೆ ಆಯ್ಕೆಮಾಡಿ|ನಿಮ್ಮ ಹೆಸರು|ಮುಂದುವರಿಸಿ|ಲಿಂಕ್ ಸೇರಿಸಿ|VPN ಆನ್|VPN ಆಫ್
+          ml|മലയാളം|ക്രമീകരണം|വെള്ള|കറുപ്പ്|ഭാഷ|ഇപ്പോൾ ഓൺലൈനിൽ|സൈൻ ഔട്ട്|ആപ്പ് അടയ്ക്കുക|സ്രഷ്ടാവ്|Google അക്കൗണ്ട് തിരഞ്ഞെടുക്കുക|നിങ്ങളുടെ പേര്|തുടരുക|ലിങ്ക് ചേർക്കുക|VPN ഓൺ|VPN ഓഫ്
+          si|සිංහල|සැකසීම්|සුදු|කළු|භාෂාව|දැන් සබැඳිව|වරන්න|යෙදුම වසන්න|නිර්මාපක|Google ගිණුම තෝරන්න|ඔබේ නම|ඉදිරියට|සබැඳිය එක් කරන්න|VPN ක්‍රියාත්මකයි|VPN අක්‍රියයි
+          th|ไทย|การตั้งค่า|ขาว|ดำ|ภาษา|ออนไลน์ตอนนี้|ออกจากระบบ|ปิดแอป|สร้างโดย|เลือกบัญชี Google|ชื่อของคุณ|ต่อไป|เพิ่มลิงก์|เปิด VPN แล้ว|ปิด VPN อยู่
+          mn|Монгол|Тохиргоо|Цагаан|Хар|Хэл|Одоо онлайн|Бүртгэлээс гарах|Аппаас гарах|Бүтээгч|Google бүртгэл сонгох|Таны нэр|Үргэлжлүүлэх|Холбоос нэмэх|VPN асаалттай|VPN унтраалттай
+          zh-CN|简体中文|设置|白色|黑色|语言|当前在线|退出账号|退出应用|作者|选择 Google 账号|你的名字|继续|添加链接|VPN 已开启|VPN 已关闭
+          zh-TW|繁體中文|設定|白色|黑色|語言|目前在線|登出|結束應用程式|作者|選擇 Google 帳戶|你的名字|繼續|新增連結|VPN 已開啟|VPN 已關閉
+          ja|日本語|設定|白|黒|言語|現在オンライン|ログアウト|アプリを終了|作者|Google アカウントを選択|お名前|続行|リンクを追加|VPN オン|VPN オフ
+          ko|한국어|설정|흰색|검정|언어|현재 접속자|로그아웃|앱 종료|제작자|Google 계정 선택|이름|계속|링크 추가|VPN 켜짐|VPN 꺼짐
+          vi|Tiếng Việt|Cài đặt|Trắng|Đen|Ngôn ngữ|Đang trực tuyến|Đăng xuất|Thoát ứng dụng|Tạo bởi|Chọn tài khoản Google|Tên của bạn|Tiếp tục|Thêm liên kết|VPN đang bật|VPN đang tắt
+          id|Indonesia|Setelan|Putih|Hitam|Bahasa|Sedang online|Keluar akun|Tutup aplikasi|Dibuat oleh|Pilih akun Google|Nama Anda|Lanjutkan|Tambah tautan|VPN aktif|VPN mati
+          ms|Melayu|Tetapan|Putih|Hitam|Bahasa|Dalam talian|Log keluar|Tutup aplikasi|Dicipta oleh|Pilih akaun Google|Nama anda|Teruskan|Tambah pautan|VPN hidup|VPN mati
+          tl|Filipino|Mga setting|Puti|Itim|Wika|Online ngayon|Mag-sign out|Isara ang app|Gawa ni|Pumili ng Google account|Pangalan mo|Magpatuloy|Magdagdag ng link|Naka-on ang VPN|Naka-off ang VPN`.split('\n').map(r=>r.split('|'));
+          /* Новые подписи: русский и английский. Остальные языки получают английский (кроме близких к русскому). */
+          const RU_LIKE=['ru','be','uk','kk','ky','tg','tk','uz'];
+          const X={
+           sec_look:['Оформление','Appearance'],
+           dns:['DNS-сервер','DNS server'],
+           adguard:['AdGuard (без рекламы)','AdGuard (ad blocking)'],
+           auto:['Подключаться при запуске','Connect on launch'],
+           split:['Приложения мимо VPN','Apps outside VPN'],
+           split_hint:['Отмеченные приложения будут работать напрямую, без VPN. Изменения вступят в силу при следующем подключении.','Checked apps go direct, without VPN. Changes apply on the next connection.'],
+           search:['Поиск приложений','Search apps'],
+           sec_srv:['Серверы и подписки','Servers & subscriptions'],
+           subs_update:['Обновить подписки','Update subscriptions'],
+           share_all:['Поделиться списком серверов','Share server list'],
+           del_all:['Удалить мои серверы','Delete my servers'],
+           sec_about:['О приложении','About'],
+           version:['Версия','Version'],
+           servers:['Серверы','Servers'],
+           paste:['Вставить','Paste'],
+           add:['Добавить','Add'],
+           ping:['Пинг','Ping'],
+           subs:['Подписки','Subs'],
+           ip:['Мой IP','My IP'],
+           fmt:['Подойдут: ссылка подписки https://…, vless:// vmess:// trojan:// ss:// hy2://, а также happ://add/… из Happ. Зашифрованные happ://crypt открыть нельзя.','Works with: subscription URL https://…, vless:// vmess:// trojan:// ss:// hy2:// and happ://add/… from Happ. Encrypted happ://crypt links cannot be opened.'],
+           clip_empty:['Буфер обмена пуст','Clipboard is empty'],
+           save_name:['Сохранить имя','Save name'],
+           copy_link:['Копировать ссылку','Copy link'],
+           share:['Поделиться','Share'],
+           del:['Удалить сервер','Delete server'],
+           ms:['мс','ms'],
+           ipchk:['Проверяю IP…','Checking IP…'],
+           nolink:['Нет своих серверов','No servers of your own'],
+           acc_saved:['Сохранённые аккаунты','Saved accounts'],
+           photo_rm:['Убрать фото','Remove photo'],
+           photo_err:['Не удалось открыть фото','Could not open the photo'],
+           cancel:['Отмена','Cancel'],
+           edit_profile:['Профиль','Profile'],
+           save:['Сохранить','Save'],
+           forget:['Удалить аккаунт из списка','Remove account from list'],
+           forgot:['Аккаунт удалён из списка','Account removed']
+          };
+          const globe=svg('<g fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="18" cy="12" r="10"/><ellipse cx="18" cy="12" rx="4.5" ry="10"/><path d="M8 12h20"/></g>');
+          const dotsIcon='<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="12" cy="19" r="2"/></svg>';
+          const codes={USA:'US',Belarus:'BY',Germany:'DE',India:'IN',Switzerland:'CH'};
+          const get=k=>{try{return localStorage.getItem(k)}catch(e){return null}};
+          const put=(k,v)=>{try{localStorage.setItem(k,v)}catch(e){}};
+          const state=()=>{try{return JSON.parse(Kometa.state())}catch(e){return {}}};
+          let lang=LANGS.find(l=>l[0]===get('lang'))||LANGS[0];
+          let current=get('sel')||'ANY',active=false,shown='',autoDone=false,lastNote=0,names=[],menuIdx=-1,stack=[];
+          let profiles=[],draft={a:''},editA='',avTarget='draft';
+          const t=i=>lang[i+2];
+          const tx=k=>{const v=X[k];return v?(RU_LIKE.includes(lang[0])?v[0]:v[1]):k};
+          function country(code,fallback){try{return new Intl.DisplayNames([lang[0]],{type:'region'}).of(code)}catch(e){return fallback}}
+          function translate(){
+           document.documentElement.lang=lang[0];
+           document.documentElement.dir=['he','ar','fa','ur'].includes(lang[0])?'rtl':'ltr';
+           document.querySelectorAll('[data-t]').forEach(e=>e.textContent=t(Number(e.dataset.t)));
+           document.querySelectorAll('[data-x]').forEach(e=>e.textContent=tx(e.dataset.x));
+           document.querySelectorAll('.ver').forEach(e=>e.textContent='v'+VERSION);
+           $('q').placeholder=tx('search');
+           shown='';
+          }
+          function theme(v){document.body.classList.toggle('dark',v==='dark');put('theme',v)}
+          let toastTimer;
+          function toast(text){
+           const el=$('toast');el.textContent=text;el.classList.add('show');
+           clearTimeout(toastTimer);toastTimer=setTimeout(()=>el.classList.remove('show'),3800);
+          }
+          /* кнопка «назад» телефона: Kometa.canBack сообщает приложению, есть ли что закрывать */
+          function updBack(){Kometa.canBack(stack.length>0||!!document.querySelector('dialog[open]'))}
+          function openPage(id){$(id).hidden=false;stack.push(id);updBack()}
+          function goBack(){
+           const d=document.querySelector('dialog[open]');
+           if(d){d.close();updBack();return}
+           const id=stack.pop();if(id)$(id).hidden=true;
+           updBack();
+          }
+          function modal(id){$(id).showModal();updBack()}
+          const fmt=n=>{n=Number(n)||0;const u=['B','KB','MB','GB','TB'];let i=0;while(n>=1024&&i<4){n/=1024;i++}return (i&&n<10?n.toFixed(1):Math.round(n))+' '+u[i]};
+          const clock=sec=>{sec=Math.max(0,Math.floor(sec));return [Math.floor(sec/3600),Math.floor(sec%3600/60),sec%60].map(v=>String(v).padStart(2,'0')).join(':')};
+          const rank=p=>p>=0?p:1e9;
+          function pingView(p,pinging){
+           if(p>=0)return [p+' '+tx('ms'),p<150?'good':p<400?'mid':'bad'];
+           if(p===-1)return ['✕','bad'];
+           if(p===-2)return ['UDP',''];
+           return [pinging?'…':'',''];
+          }
+          function row(key,label,flag,idx,ping,pinging){
+           const b=document.createElement('div');
+           b.className='region';b.dataset.key=key;b.tabIndex=0;b.setAttribute('role','button');
+           b.innerHTML=flag+'<span></span><small></small>'+(idx!==undefined?`<button class="dots" aria-label="menu">${dotsIcon}</button>`:'');
+           b.querySelector('span').textContent=label;
+           if(idx!==undefined){
+            const [text,cls]=pingView(ping,pinging);
+            const s=b.querySelector('small');s.textContent=text;s.className=cls;
+            b.querySelector('.dots').onclick=e=>{e.stopPropagation();openMenu(idx)};
+           }
+           b.onclick=()=>{current=key;put('sel',key);if(active)Kometa.connect(key);refresh()};
+           $('list').append(b);
+          }
+          function build(servers,pings,pinging){
+           $('list').textContent='';
+           row('ANY','Auto',globe);
+           const order=servers.map((_,i)=>i);
+           if(pings.some(p=>p>=0))order.sort((a,b)=>rank(pings[a])-rank(pings[b]));
+           order.forEach(i=>row('SUB:'+i,servers[i],globe,i,pings[i],pinging));
+           R.forEach(([n,ru,flag])=>row(codes[n],country(codes[n],ru),flag));
+          }
+          function openMenu(i){
+           menuIdx=i;$('menutitle').textContent=names[i]||'';$('rn').value=names[i]||'';modal('menu');
+          }
+          function refresh(){
+           const s=state(),acc=s.account||'';
+           if(acc&&!prof(acc)&&get('name')){profiles.push({e:acc,n:get('name'),a:''});put('name','');saveProfiles()}
+           const p=acc?prof(acc):null,adding=!!acc&&!p,logged=!!p,name=p?p.n:'';
+           $('login').hidden=logged;
+           $('pick').hidden=adding;
+           $('namebox').hidden=!adding;
+           $('saved').hidden=$('savedtitle').hidden=adding||!profiles.length;
+           $('mail').textContent=acc;
+           $('lnote').textContent=acc?'':s.note||'';
+           if(adding){paintPick($('avbtn'),draft.a,$('name').value);$('avdel').hidden=!draft.a}
+           $('pname').textContent=name||'—';
+           $('pmail').textContent=acc;
+           setAva($('ava'),p&&p.a,name);setAva($('hava'),p&&p.a,name);
+           names=s.servers||[];
+           const key=JSON.stringify([names,s.pings,s.pinging,lang[0]]);
+           if(key!==shown){shown=key;build(names,s.pings||[],s.pinging)}
+           active=!!(s.on||s.busy);
+           if(active&&s.region)current=s.region;
+           let text=s.on?t(12):s.busy?'…':t(13);
+           if(lang[0]==='ru'){
+            text=s.status||text;
+            if(!active&&s.status==='VPN выключен')text=s.note||s.error||s.status;
+           }
+           $('status').textContent=text;
+           $('power').classList.toggle('on',!!s.on);
+           $('power').classList.toggle('busy',!!s.busy);
+           $('stats').hidden=!s.on;
+           if(s.on){
+            $('dl').textContent=fmt(s.rxSpeed)+'/s';$('ul').textContent=fmt(s.txSpeed)+'/s';
+            $('dtot').textContent=fmt(s.rx);$('utot').textContent=fmt(s.tx);
+            $('clock').textContent=clock(s.seconds);
+           }
+           $('ipline').textContent=s.ip==='…'?tx('ipchk'):s.ip||'';
+           if(s.noteId!==undefined){
+            if(s.noteId!==lastNote){lastNote=s.noteId;if(s.note)toast(s.note)}
+           }
+           const counts=s.counts||{},loaded=!!counts.ANY;
+           document.querySelectorAll('.region').forEach(b=>{
+            const k=b.dataset.key;
+            b.classList.toggle('sel',k===current);
+            if(!k.startsWith('SUB:'))b.querySelector('small').textContent=!loaded?'':counts[k]||'—';
+           });
+           if(logged&&!autoDone){
+            autoDone=true;
+            if(get('auto')==='1'&&!active)Kometa.connect(current);
+           }
+          }
+          /* аккаунты и аватарки */
+          const closeIcon='<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>';
+          const prof=e=>profiles.find(p=>p.e===e);
+          function loadProfiles(){try{profiles=JSON.parse(Kometa.pref('profiles','[]'));if(!Array.isArray(profiles))profiles=[]}catch(e){profiles=[]}}
+          function saveProfiles(){Kometa.setPref('profiles',JSON.stringify(profiles));drawSaved()}
+          function letter(n){return (n||'').trim().charAt(0).toUpperCase()}
+          function setAva(el,a,name){
+           if(el._a!==(a||'')){el._a=a||'';el.style.backgroundImage=a?`url("${a}")`:''}
+           el.textContent=a?'':letter(name)||'?';
+          }
+          function paintPick(btn,a,name){
+           if(btn._a!==(a||'')){btn._a=a||'';btn.style.backgroundImage=a?`url("${a}")`:''}
+           btn.querySelector('b').textContent=a?'':letter(name)||'+';
+          }
+          function drawSaved(){
+           const box=$('saved');box.textContent='';
+           profiles.forEach(p=>{
+            const d=document.createElement('div');d.className='acc';d.tabIndex=0;d.setAttribute('role','button');
+            d.innerHTML='<div class="avatar sm"></div><span><b></b><small></small></span><button class="x" aria-label="x">'+closeIcon+'</button>';
+            setAva(d.querySelector('.avatar'),p.a,p.n);
+            d.querySelector('b').textContent=p.n;d.querySelector('small').textContent=p.e;
+            d.onclick=()=>{Kometa.setPref('account',p.e);refresh()};
+            d.querySelector('.x').onclick=e=>{e.stopPropagation();forget(p.e)};
+            box.append(d);
+           });
+          }
+          function forget(email){
+           profiles=profiles.filter(x=>x.e!==email);saveProfiles();
+           if(state().account===email){while(stack.length)goBack();Kometa.logout()}
+           toast(tx('forgot'));refresh();
+          }
+          function cropPhoto(file,cb){
+           const img=new Image(),url=URL.createObjectURL(file);
+           img.onload=()=>{
+            const n=256,c=document.createElement('canvas');c.width=c.height=n;
+            const side=Math.min(img.width,img.height);
+            c.getContext('2d').drawImage(img,(img.width-side)/2,(img.height-side)/2,side,side,0,0,n,n);
+            URL.revokeObjectURL(url);cb(c.toDataURL('image/jpeg',0.85));
+           };
+           img.onerror=()=>{URL.revokeObjectURL(url);cb(null)};
+           img.src=url;
+          }
+          function pickPhoto(target){avTarget=target;const f=$('avfile');f.value='';f.click()}
+          async function online(){
+           if(!COUNTER_URL.startsWith('https://')){$('online').textContent='счётчик не подключён';return}
+           try{
+            let id=get('cid');
+            if(!id){id=Date.now().toString(36)+Math.random().toString(36).slice(2,10);put('cid',id)}
+            const base=COUNTER_URL.replace(/\/+$/,'');
+            const mine=await fetch(`${base}/online/${id}.json`,{method:'PUT',body:'{".sv":"timestamp"}'});
+            if(!mine.ok)throw 0;
+            const now=await mine.json();
+            const all=await fetch(`${base}/online.json`);
+            if(!all.ok)throw 0;
+            $('online').textContent=Object.values(await all.json()||{}).filter(x=>x>now-150000).length;
+           }catch(e){$('online').textContent='нет связи'}
+          }
+          /* приложения мимо VPN */
+          let apps=[],bypass=new Set();
+          function countApps(){$('appscount').textContent=bypass.size?String(bypass.size):''}
+          function loadBypass(){bypass=new Set((Kometa.pref('bypass','')||'').split(',').filter(Boolean));countApps()}
+          function drawApps(){
+           const q=$('q').value.trim().toLowerCase(),box=$('applist');box.textContent='';
+           apps.filter(a=>!q||a.n.toLowerCase().includes(q)||a.p.toLowerCase().includes(q)).forEach(a=>{
+            const l=document.createElement('label');l.className='approw';
+            const c=document.createElement('input');c.type='checkbox';c.className='sw';c.checked=bypass.has(a.p);
+            c.onchange=()=>{if(c.checked)bypass.add(a.p);else bypass.delete(a.p);Kometa.setPref('bypass',[...bypass].join(','));countApps()};
+            const s=document.createElement('span');s.innerHTML='<b></b><small></small>';
+            s.querySelector('b').textContent=a.n;s.querySelector('small').textContent=a.p;
+            l.append(s,c);box.append(l);
+           });
+          }
+          function addFrom(text){
+           if(!text||!text.trim()){toast(tx('clip_empty'));return false}
+           Kometa.addLink(text);return true;
+          }
+          function resetSel(){current='ANY';put('sel','ANY')}
+          LANGS.forEach(l=>$('lang').add(new Option(l[1],l[0])));
+          $('lang').value=lang[0];
+          $('lang').onchange=()=>{lang=LANGS.find(l=>l[0]===$('lang').value);put('lang',lang[0]);translate();refresh()};
+          $('pick').onclick=()=>Kometa.pickAccount();
+          $('go').onclick=()=>{
+           const v=$('name').value.trim(),acc=state().account;
+           if(!v||!acc)return;
+           profiles=profiles.filter(x=>x.e!==acc);profiles.push({e:acc,n:v,a:draft.a});saveProfiles();
+           draft={a:''};$('name').value='';refresh();
+          };
+          $('gocancel').onclick=()=>{draft={a:''};$('name').value='';Kometa.logout();refresh()};
+          $('avbtn').onclick=()=>pickPhoto('draft');
+          $('avdel').onclick=()=>{draft.a='';refresh()};
+          $('avbtn2').onclick=()=>pickPhoto('edit');
+          $('avdel2').onclick=()=>{editA='';paintPick($('avbtn2'),'',$('name2').value);$('avdel2').hidden=true};
+          $('name2').oninput=()=>paintPick($('avbtn2'),editA,$('name2').value);
+          $('avfile').onchange=()=>{
+           const f=$('avfile').files[0];if(!f)return;
+           cropPhoto(f,d=>{
+            if(!d){toast(tx('photo_err'));return}
+            if(avTarget==='draft')draft.a=d;else{editA=d;paintPick($('avbtn2'),d,$('name2').value);$('avdel2').hidden=false}
+            refresh();
+           });
+          };
+          $('pcard').onclick=()=>{
+           const p=prof(state().account);if(!p)return;
+           editA=p.a;$('name2').value=p.n;$('pmail2').textContent=p.e;
+           paintPick($('avbtn2'),editA,p.n);$('avdel2').hidden=!editA;modal('profbox');
+          };
+          $('psave').onclick=()=>{
+           const v=$('name2').value.trim(),p=prof(state().account);
+           if(!p||!v)return;
+           p.n=v;p.a=editA;saveProfiles();$('profbox').close();refresh();
+          };
+          $('pforget').onclick=()=>{$('profbox').close();forget(state().account)};
+          $('hava').onclick=()=>$('gear').click();
+          $('gear').onclick=()=>{
+           $('dns').value=Kometa.pref('dns','cf');$('auto').checked=get('auto')==='1';loadBypass();
+           openPage('settings');online();
+          };
+          document.querySelectorAll('[data-back]').forEach(b=>b.onclick=goBack);
+          $('white').onclick=()=>theme('light');
+          $('black').onclick=()=>theme('dark');
+          $('dns').onchange=()=>Kometa.setPref('dns',$('dns').value);
+          $('auto').onchange=()=>put('auto',$('auto').checked?'1':'0');
+          $('openapps').onclick=()=>{
+           loadBypass();
+           try{apps=JSON.parse(Kometa.apps())}catch(e){apps=[]}
+           $('q').value='';drawApps();openPage('apps');
+          };
+          $('q').oninput=drawApps;
+          $('s_subs').onclick=()=>Kometa.updateSubs();
+          $('s_share').onclick=()=>Kometa.shareAll();
+          $('s_del').onclick=()=>{Kometa.removeLinks();resetSel()};
+          $('logout').onclick=()=>{$('name').value='';draft={a:''};while(stack.length)goBack();Kometa.logout();refresh()};
+          $('exit').onclick=()=>Kometa.exit();
+          $('badd').onclick=()=>modal('linkbox');
+          $('bpaste').onclick=()=>addFrom(Kometa.clipboard());
+          $('bping').onclick=()=>{if(!names.length)toast(tx('nolink'));else Kometa.pingAll()};
+          $('bsubs').onclick=()=>Kometa.updateSubs();
+          $('bip').onclick=()=>Kometa.myIp();
+          $('linkpaste').onclick=()=>{const c=Kometa.clipboard();if(c&&c.trim())$('link').value=c;else toast(tx('clip_empty'))};
+          $('linkok').onclick=()=>{const v=$('link').value.trim();if(v){Kometa.addLink(v);$('link').value='';$('linkbox').close()}};
+          $('mname').onclick=()=>{Kometa.renameServer(menuIdx,$('rn').value);$('menu').close()};
+          $('mcopy').onclick=()=>{Kometa.copyServer(menuIdx);$('menu').close()};
+          $('mshare').onclick=()=>{Kometa.shareServer(menuIdx);$('menu').close()};
+          $('mdel').onclick=()=>{
+           if(active)Kometa.disconnect();
+           Kometa.deleteServer(menuIdx);resetSel();$('menu').close();
+          };
+          document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>b.closest('dialog').close());
+          document.querySelectorAll('dialog').forEach(d=>d.addEventListener('close',updBack));
+          $('power').onclick=()=>{if(active)Kometa.disconnect();else Kometa.connect(current)};
+          $('refresh').onclick=()=>Kometa.refresh();
+          theme(get('theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'));
+          loadProfiles();drawSaved();translate();Kometa.refresh();refresh();setInterval(refresh,700);online();setInterval(online,60000);
+          </script>
+          </body>
+          </html>
+          KOMETA_EOF
+
+      - name: Адрес счётчика
+        run: |
+          sed -i "s|__COUNTER_URL__|$COUNTER_URL|" app/src/main/assets/index.html
+
+      - name: VPN-ядро mihomo
+        run: |
+          set -euo pipefail
+          FILE=mihomo-android-arm64-v8-v1.19.34.gz
+          curl -fsSL --retry 3 -O "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/$FILE"
+          echo "48a71fc6a68e2909587176e0ab7185d8f2fac298fa96ccdacf30ea86ab2359b5  $FILE" | sha256sum -c -
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+          gzip -dc "$FILE" > app/src/main/jniLibs/arm64-v8a/libmihomo.so
+
+      - name: Туннель hev-socks5-tunnel
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch 2.9.3 --recursive --shallow-submodules https://github.com/heiher/hev-socks5-tunnel native/jni
+          "$ANDROID_NDK_HOME/ndk-build" -C native -j"$(nproc)" APP_ABI=arm64-v8a APP_SUPPORT_FLEXIBLE_PAGE_SIZES=true
+          cp native/libs/arm64-v8a/libhev-socks5-tunnel.so app/src/main/jniLibs/arm64-v8a/
+
+      - name: Сборка APK
+        run: |
+          set -u
+          set +e
+          gradle --no-daemon --console=plain :app:assembleDebug > build.log 2>&1
+          code=$?
+          set -e
+          if [ "$code" -ne 0 ]; then
+            grep -E -A3 "error:|What went wrong|Execution failed|Manifest merger|AAPT" build.log | head -45 > errors.txt || true
+            [ -s errors.txt ] || tail -n 30 build.log > errors.txt
+            { echo '### Ошибка сборки'; echo '```'; cat errors.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            msg=$(sed -e 's/%/%25/g' -e 's/\r//g' errors.txt | awk '{printf "%s%%0A", $0}')
+            echo "::error title=Причина ошибки::${msg}"
+            tail -n 60 build.log
+            exit 1
+          fi
+          tail -n 5 build.log
+          cp app/build/outputs/apk/debug/app-debug.apk KometaVPN.apk
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: KometaVPN
+          path: KometaVPN.apk
+          if-no-files-found: error
